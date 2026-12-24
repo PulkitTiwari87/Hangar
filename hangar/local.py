@@ -1,6 +1,7 @@
 """The self-hosted backend: bare git repos plus SQLite for pull requests and issues."""
 
 import contextlib
+import copy
 import os
 import sqlite3
 import subprocess
@@ -49,6 +50,14 @@ def required(value, what):
 
 
 class LocalForge:
+    actor = None  # the logged-in user on the server; the CLI signs with your git identity
+
+    def as_user(self, name):
+        """This forge, writing in the name of `name`."""
+        forge = copy.copy(self)
+        forge.actor = name
+        return forge
+
     def __init__(self, home=None):
         self.home = Path(home or os.environ.get("HANGAR_HOME") or Path.home() / ".hangar")
         self.repos = self.home / "repos"
@@ -70,6 +79,8 @@ class LocalForge:
             db.close()  # rolls back anything not committed
 
     def identity(self):
+        if self.actor:
+            return self.actor, f"{self.actor}@users.hangar.invalid"
         return git_config("user.name", "Hangar"), git_config("user.email", "hangar@localhost")
 
     def path(self, repo):

@@ -212,7 +212,7 @@
       <h1><span>Every branch</span> <span>lands <em>at home.</em></span></h1>
       <p class="sub">Git hosting you run on your own machine, with pull requests, issues and Actions.</p>
       <div class="row">
-        <a class="btn go" href="#run">Run it in three lines</a>
+        <a class="btn go" href="#run">Run it in four lines</a>
         <a class="btn" href="#merge">Watch a merge</a>
       </div>
     </div>
@@ -306,11 +306,12 @@
 
     <section id="run" class="run">
       <div class="rise-in">
-        <h2>Run it in three lines</h2>
-        <p class="sub">From the project folder, with Python 3.10 and git 2.38 or newer. Then open http://127.0.0.1:8470.</p>
-        <div class="row"><button type="button" class="btn go" id="copy">Copy the three lines</button></div>
+        <h2>Run it in four lines</h2>
+        <p class="sub">From the project folder, with Python 3.10 and git 2.38 or newer. Then sign in at http://127.0.0.1:8470.</p>
+        <div class="row"><button type="button" class="btn go" id="copy">Copy the four lines</button></div>
       </div>
       <div class="beam rise-in" style="--d:.1s"><div class="term" style="min-height:0"><pre><code id="install">pip install -e ".[actions]"
+hangar user add alice --admin
 hangar repo create my-project
 hangar serve</code></pre></div></div>
     </section>
@@ -318,8 +319,8 @@ hangar serve</code></pre></div></div>
     <section id="faq">
       <h2 class="rise-in">Straight answers</h2>
       <div class="faq">
-        <div class="card spot rise-in"><h3>Can my team log in?</h3><p>No. There is no login yet. Hangar is for one person on their own machine, so do not expose it to a network.</p></div>
-        <div class="card spot rise-in" style="--d:.08s"><h3>Are Actions safe?</h3><p>They run as you, without a sandbox. They are off by default, get none of your tokens as environment variables, and are only for code you trust.</p></div>
+        <div class="card spot rise-in"><h3>Can my team log in?</h3><p>Accounts, passwords and access tokens work. Every account can still read and write every repository, and Hangar listens on your machine only.</p></div>
+        <div class="card spot rise-in" style="--d:.08s"><h3>Are Actions safe?</h3><p>Not yet. They run as you, without a sandbox, so anyone with an account who can push can run commands. They are off by default.</p></div>
         <div class="card spot rise-in"><h3>Is this all of GitHub?</h3><p>No. There are no forks, stars, wikis, projects, packages, Pages or organisations.</p></div>
         <div class="card spot rise-in" style="--d:.08s"><h3>Where is my code?</h3><p>In the .hangar folder in your home directory: bare git repositories and one database file.</p></div>
       </div>
@@ -329,7 +330,7 @@ hangar serve</code></pre></div></div>
 
 <footer>
   <div class="giant" aria-hidden="true">Hangar</div>
-  <div class="wrap small"><span>Self-hosted, single user, version 0.2</span><a href="#top">Back to top</a></div>
+  <div class="wrap small"><span>Self-hosted, version 0.2</span><a href="#top">Back to top</a></div>
 </footer>
 
 <div class="themes" role="group" aria-label="Colour theme">
@@ -507,7 +508,7 @@ hangar serve</code></pre></div></div>
   $("copy").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("install").textContent);
     $("copy").textContent = "Copied";
-    setTimeout(() => { $("copy").textContent = "Copy the three lines"; }, 1600);
+    setTimeout(() => { $("copy").textContent = "Copy the four lines"; }, 1600);
   });
   function countUp(el) {
     if (still) return;

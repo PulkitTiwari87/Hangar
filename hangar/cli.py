@@ -1,6 +1,7 @@
 """The `hangar` command."""
 
 import argparse
+import getpass
 import json
 import re
 import subprocess
@@ -61,6 +62,50 @@ def emit(args, result, render):
 def cmd_serve(args):
     from .server import serve
     serve(args.port)
+
+
+def _auth():
+    from .auth import Auth
+    return Auth(forge_for(None))
+
+
+def _new_password(from_stdin):
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    password = getpass.getpass("New password: ")
+    if getpass.getpass("Again: ") != password:
+        raise HangarError("the two passwords differ")
+    return password
+
+
+def cmd_user(args):
+    auth = _auth()
+    if args.action == "list":
+        return emit(args, auth.list_users(), lambda us: table(
+            [{**u, "role": "admin" if u["admin"] else "member"} for u in us], "name", "role", "created"))
+    if args.action == "add":
+        auth.add_user(args.name, _new_password(args.password_stdin), admin=args.admin)
+        print(f"Added {args.name}. For git, create a token: hangar token create {args.name}")
+    elif args.action == "passwd":
+        auth.set_password(args.name, _new_password(args.password_stdin))
+        print(f"Password changed and browser sessions ended. Access tokens still work; "
+              f"see: hangar token list {args.name}")
+    else:
+        auth.remove_user(args.name)
+        print(f"Removed {args.name}.")
+
+
+def cmd_token(args):
+    auth = _auth()
+    if args.action == "create":
+        token = auth.create_token(args.user, args.name)
+        print(f"{token}\nShown once. Use it as the password when git asks.")
+    elif args.action == "list":
+        emit(args, auth.list_tokens(args.user),
+             lambda ts: table(ts, "id", "name", "created", "last_used"))
+    else:
+        auth.revoke_token(args.user, args.id)
+        print("Revoked.")
 
 
 def cmd_repo(args):
@@ -161,7 +206,7 @@ def cmd_actions(args):
         print(f"Actions {action}d for {repo}.")
         if action == "enable":
             print("Workflows in this repository now run on this computer, as you, without a "
-                  "sandbox.\nAnyone who can reach the Hangar port can push one.\n"
+                  "sandbox.\nAnyone with an account who can push one can run commands as you.\n"
                   "Only pushes to the http:// address start runs, not pushes to the folder path.")
         return 0
     if action == "list":
@@ -232,6 +277,20 @@ def build_parser():
 
     add(commands, "serve", cmd_serve, "start the web GUI and git server",
         arg("--port", type=int, default=8470))
+
+    user = commands.add_parser("user", help="accounts for the server").add_subparsers(
+        dest="action", required=True)
+    stdin = arg("--password-stdin", action="store_true", help="read the password from stdin")
+    add(user, "add", cmd_user, "create an account", arg("name"),
+        arg("--admin", action="store_true", help="may use GitHub and AI features"), stdin)
+    add(user, "list", cmd_user, "list accounts")
+    add(user, "passwd", cmd_user, "change a password", arg("name"), stdin)
+    add(user, "remove", cmd_user, "delete an account and its tokens", arg("name"))
+    token = commands.add_parser("token", help="access tokens for git").add_subparsers(
+        dest="action", required=True)
+    add(token, "create", cmd_token, "create one", arg("user"), arg("--name", default="git"))
+    add(token, "list", cmd_token, "list them", arg("user"))
+    add(token, "revoke", cmd_token, "revoke one", arg("user"), arg("id", type=int))
 
     repo = commands.add_parser("repo", help="repositories").add_subparsers(dest="action", required=True)
     add(repo, "create", cmd_repo, "create a repository",

@@ -10,11 +10,12 @@ A repository called `name` is hosted by you; `owner/name` is on GitHub.
 - Issues with labels
 - Actions: run your `.github/workflows` on your own machine
 - Code search, branches and compare, tags and releases, rendered README
+- Accounts with sign-in and access tokens
 - Tech stack of each repository: languages and tools
 - Claude summaries and reviews of pull requests (optional)
 - No framework and no database server
 
-Hangar is a working name, and this is version 0.2: **single user, no login, local machine only.** It covers the everyday parts of GitHub, not all of it: there are no forks, stars, wikis, projects, packages, Pages or organisations.
+Hangar is a working name, and this is version 0.2: **it listens on your own machine only, and every account can read and write every repository.** It covers the everyday parts of GitHub, not all of it: there are no forks, stars, wikis, projects, packages, Pages or organisations.
 
 ## Requirements
 
@@ -37,22 +38,38 @@ Python 3.10 or newer, and git 2.38 or newer. Actions also need PyYAML (`pip inst
 
 ```
 pip install -e .
+hangar user add alice --admin
 hangar repo create my-project
 hangar serve
 ```
 
-Open <http://127.0.0.1:8470>, then push an existing project:
+Open <http://127.0.0.1:8470> and sign in. To use git, create an access token (in the GUI under **Tokens**, or with `hangar token create alice`), then push an existing project:
 
 ```
 git remote add origin http://127.0.0.1:8470/my-project.git
 git push -u origin main
 ```
 
-`python -m hangar` works without installing.
+Git asks for a user name and password: give your account name and the **token**. `python -m hangar` works without installing.
+
+## Accounts
+
+```
+hangar user add NAME [--admin]
+hangar user list | passwd NAME | remove NAME
+hangar token create NAME [--name laptop]
+hangar token list NAME
+hangar token revoke NAME ID
+```
+
+- Accounts are created from the command line only; there is no sign-up page.
+- A password has at least 10 characters. Signing in is locked for five minutes after five wrong tries.
+- Only administrators can reach GitHub repositories and Claude review through the server, because both use your own `GITHUB_TOKEN` and Anthropic account.
+- The `hangar` command works on the data folder directly, so it needs no sign-in: whoever can read that folder is in charge.
 
 ## Command line
 
-The CLI works directly on your data; `hangar serve` does not need to be running.
+The CLI works directly on your data; `hangar serve` does not need to be running, and no sign-in is needed.
 
 ```
 hangar repo create|list|view|clone
@@ -125,7 +142,7 @@ hangar pr review my-project 1
 
 ## Security
 
-The server listens on `127.0.0.1` only. There is no authentication, so **do not expose the port** through a proxy, tunnel or container port mapping. See [SECURITY.md](SECURITY.md).
+The server listens on `127.0.0.1` only and has no HTTPS yet, so **do not expose the port** through a proxy, tunnel or container port mapping. See [SECURITY.md](SECURITY.md).
 
 ## Landing page
 

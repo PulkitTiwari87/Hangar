@@ -1,5 +1,6 @@
 """End to end: a real server, real git pushes, a temporary HANGAR_HOME."""
 
+import base64
 import contextlib
 import io
 import json
@@ -13,6 +14,7 @@ import urllib.request
 from pathlib import Path
 
 from hangar import cli, gitio
+from hangar.auth import Auth
 from hangar.gitio import HangarError
 from hangar.local import LocalForge
 from hangar.server import make_server
@@ -22,6 +24,7 @@ ENV = {
     "GIT_AUTHOR_NAME": "Tester", "GIT_AUTHOR_EMAIL": "tester@example.invalid",
     "GIT_COMMITTER_NAME": "Tester", "GIT_COMMITTER_EMAIL": "tester@example.invalid",
 }
+PASSWORD = "test-password-123"  # made up for these throwaway accounts
 
 
 def git(cwd, *args):
@@ -40,16 +43,20 @@ class Hosted(unittest.TestCase):
         self.root = Path(temp.name)
         os.environ["HANGAR_HOME"] = str(self.root / "home")
         self.forge = LocalForge()
+        self.auth = Auth(self.forge)
+        self.auth.add_user("tester", PASSWORD, admin=True)
+        self.token = self.auth.create_token("tester", "tests")
         self.server = make_server(0, self.forge, quiet=True)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.remote = self.base.replace("//", f"//tester:{self.token}@") + "/demo.git"
         self.forge.create_repo("demo", "A demo")
         self.work = self.root / "work"
         self.work.mkdir()
         git(self.work, "init", "-q", "--initial-branch=main")
-        git(self.work, "remote", "add", "origin", f"{self.base}/demo.git")
+        git(self.work, "remote", "add", "origin", self.remote)
         self.commit("src/app.py", "print('one')\n", "first")
         git(self.work, "push", "-q", "origin", "main")
         git(self.work, "switch", "-q", "-c", "feature")
@@ -64,7 +71,8 @@ class Hosted(unittest.TestCase):
         git(self.work, "commit", "-q", "-m", message)
 
     def request(self, path, data=None, headers=None):
-        request = urllib.request.Request(self.base + path, headers=headers or {})
+        headers = {"Authorization": f"Bearer {self.token}", **(headers or {})}
+        request = urllib.request.Request(self.base + path, headers=headers)
         if data is not None:
             request.data = json.dumps(data).encode()
             request.add_header("Content-Type", "application/json")
@@ -78,7 +86,7 @@ class Hosted(unittest.TestCase):
 
 class Hosting(Hosted):
     def test_clone_returns_what_was_pushed(self):
-        git(self.root, "clone", "-q", f"{self.base}/demo.git", "copy")
+        git(self.root, "clone", "-q", self.remote, "copy")
         self.assertEqual((self.root / "copy/src/app.py").read_text(), "print('one')\n")
 
     def test_large_push_uses_chunked_upload(self):
@@ -134,7 +142,8 @@ class Hosting(Hosted):
         self.assertEqual(self.request("/api/repos", headers={"Host": "evil.example"})[0], 403)
         status, _ = self.request("/api/create_repo", {"name": "x"}, {"Origin": "http://evil.example"})
         self.assertEqual(status, 403)
-        status, _ = self.request("/demo.git/git-receive-pack", {"a": 1})
+        basic = "Basic " + base64.b64encode(f"tester:{self.token}".encode()).decode()
+        status, _ = self.request("/demo.git/git-receive-pack", {"a": 1}, {"Authorization": basic})
         self.assertEqual(status, 415)
 
 

@@ -3,6 +3,7 @@
 
 const $ = (id) => document.getElementById(id);
 let renderCount = 0;
+let me = null; // {name, admin} while signed in
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -22,6 +23,8 @@ async function api(name, params, post) {
     ? await fetch("/api/" + name, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params) })
     : await fetch("/api/" + name + "?" + new URLSearchParams(params));
   const data = await response.json();
+  // The session ended (expired, password changed, account removed): back to the sign-in form.
+  if (response.status === 401 && me) { me = null; queueMicrotask(render); }
   if (!response.ok) throw new Error(data.error || response.statusText);
   return data;
 }
@@ -43,8 +46,10 @@ const button = (label, work, kind) =>
 const copyButton = (text, kind) => button("Copy", () => navigator.clipboard.writeText(text), kind);
 
 function form(fields, submitLabel, work) {
-  const inputs = fields.map(([name, placeholder, multiline]) =>
-    h(multiline ? "textarea" : "input", { name, placeholder, "aria-label": placeholder }));
+  // The third entry of a field is true for a text area, or an input type such as "password".
+  const inputs = fields.map(([name, placeholder, kind]) =>
+    h(kind === true ? "textarea" : "input",
+      { name, placeholder, "aria-label": placeholder, type: typeof kind === "string" && kind }));
   const submit = h("button", { class: "primary" }, submitLabel);
   return h("form", {
     class: "panel form",
@@ -440,7 +445,49 @@ async function itemView({ repo, kind, number }) {
   ];
 }
 
+function loginView() {
+  return [h("div", { class: "login" }, h("h1", null, "Sign in"),
+    form([["name", "User name"], ["password", "Password", "password"]], "Sign in", async (v) => {
+      me = await api("login", v, true);
+      await render();
+    }),
+    h("p", { class: "muted" }, "Accounts are made from a terminal: python -m hangar user add NAME"))];
+}
+
+async function tokensView() {
+  const tokens = await api("tokens", {});
+  const fresh = h("div", null);
+  const creator = form([["name", "Name, for example laptop"]], "Create token", async (v) => {
+    const { token } = await api("create_token", v, true);
+    await render();
+    $("main").querySelector(".fresh").append(panel(
+      [h("strong", null, "Copy it now: it is not shown again"), copyButton(token, "push")], h("pre", null, token)));
+  });
+  fresh.className = "fresh";
+  return [
+    h("h1", null, "Access tokens"),
+    h("p", { class: "muted" }, "When git asks for a password, use a token. Your sign-in password does not work there."),
+    creator, fresh,
+    rows(tokens.map((t) => h("div", { class: "row" },
+      h("span", { class: "grow" }, t.name),
+      h("span", { class: "muted" }, "created " + ago(t.created)),
+      h("span", { class: "muted" }, t.last_used ? "used " + ago(t.last_used) : "never used"),
+      button("Revoke", async () => { await api("revoke_token", { id: t.id }, true); await render(); }, "danger"))),
+    "No tokens yet."),
+  ];
+}
+
+function drawAccount() {
+  $("open").hidden = !me || !me.admin; // GitHub is reached with the owner's token: administrators only
+  $("account").replaceChildren(...(me ? [
+    h("span", { class: "muted" }, me.name),
+    h("a", { href: "#tokens" }, "Tokens"),
+    button("Sign out", async () => { await api("logout", {}, true); me = null; location.hash = ""; await render(); }),
+  ] : []));
+}
+
 const VIEWS = {
+  tokens: tokensView,
   repos: reposView, code: codeView, commits: commitsView, commit: commitView, list: listView, item: itemView,
   search: searchView, branches: branchesView, compare: compareView, runs: runsView, run: runView, releases: releasesView,
 };
@@ -468,8 +515,18 @@ async function render() {
   const [view, query] = location.hash.slice(1).split("?");
   const name = VIEWS[view] ? view : "repos";
   const params = Object.fromEntries(new URLSearchParams(query));
-  drawTabs(name, params);
   showError(null);
+  if (!me) {
+    try { me = await api("me", {}); } catch { /* not signed in */ }
+    if (mine !== renderCount) return;
+  }
+  drawAccount();
+  if (!me) {
+    drawTabs("login", {});
+    $("main").replaceChildren(...loginView());
+    return;
+  }
+  drawTabs(name, params);
   try {
     const nodes = await VIEWS[name](params);
     if (mine === renderCount) $("main").replaceChildren(...nodes.flat(Infinity).filter(Boolean));

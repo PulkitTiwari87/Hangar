@@ -1,9 +1,11 @@
 """JSON API, git smart HTTP and the static web GUI.
 
-There is no login: the server binds to 127.0.0.1 only. The Host check blocks DNS
-rebinding; the JSON content type and Origin checks block cross-site writes.
+Every API call and git request needs an account: a session cookie or a token. The server binds
+to 127.0.0.1 only. The Host check blocks DNS rebinding; the JSON content type and Origin checks
+block cross-site writes.
 """
 
+import base64
 import gzip
 import json
 import os
@@ -19,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import actions, forge_for, gitio
+from .auth import SESSION_DAYS, Auth
 from .gitio import HangarError
 from .local import LocalForge
 
@@ -61,6 +64,18 @@ API = {
 }
 
 
+# The caller's own account: name: (HTTP method, accepted parameters)
+ACCOUNT = {
+    "login": ("POST", ("name", "password")),
+    "logout": ("POST", ()),
+    "me": ("GET", ()),
+    "tokens": ("GET", ()),
+    "create_token": ("POST", ("name",)),
+    "revoke_token": ("POST", ("id",)),
+}
+COOKIE = "hangar_session"
+
+
 def pkt_line(text):
     data = text.encode()
     return b"%04x" % (len(data) + 4) + data
@@ -80,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; base-uri 'none'; frame-ancestors 'none'")
@@ -89,12 +104,41 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, data, status=200):
-        self._send(status, json.dumps(data).encode(), "application/json")
+    def _json(self, data, status=200, extra=()):
+        self._send(status, json.dumps(data).encode(), "application/json", extra)
 
-    def _fail(self, status, message):
+    def _fail(self, status, message, extra=()):
         self.close_connection = True  # the request body may be unread
-        self._json({"error": message}, status)
+        self._json({"error": message}, status, extra)
+
+    # Who is asking
+
+    def _session_cookie(self):
+        # Read by hand: cookies are shared by every program on localhost, and one that
+        # SimpleCookie dislikes would make it drop ours too.
+        for part in self.headers.get("Cookie", "").split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == COOKIE:
+                return value
+        return ""
+
+    def _api_user(self):
+        header = self.headers.get("Authorization")
+        if header:
+            scheme, _, token = header.partition(" ")
+            return self.server.auth.user_for_token(token.strip()) if scheme.lower() == "bearer" else None
+        return self.server.auth.user_for_session(self._session_cookie())
+
+    def _git_user(self):
+        """git sends Basic auth. The password must be an access token, never the login password."""
+        scheme, _, value = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "basic":
+            return None
+        try:
+            password = base64.b64decode(value, validate=True).decode().partition(":")[2]
+        except ValueError:
+            return None
+        return self.server.auth.user_for_token(password)
 
     def do_GET(self):
         self._handle("GET")
@@ -133,35 +177,77 @@ class Handler(BaseHTTPRequestHandler):
     # JSON API
 
     def _api(self, method, name, params, host):
-        if name not in API or API[name][0] != method:
+        if name in ACCOUNT:
+            expected, accepted = ACCOUNT[name]
+        elif name in API:
+            expected, attribute, accepted = API[name]
+        else:
+            expected = None
+        if expected != method:
             return self._fail(404, "no such API method")
-        _, attribute, accepted = API[name]
         if method == "POST":
             origin = self.headers.get("Origin")
             if self.headers.get_content_type() != "application/json":
                 return self._fail(415, "send application/json")
             if origin and origin != f"http://{host}":
                 return self._fail(403, "cross-origin request refused")
+        # Authenticate before reading the body: strangers get nothing from us.
+        user = None if name == "login" else self._api_user()
+        if name != "login" and not user:
+            return self._fail(401, "log in first")
+        if method == "POST":
             length = int(self.headers.get("Content-Length") or 0)
             if not 0 < length <= MAX_API_BODY:
                 return self._fail(413, "body is empty or too large")
             params = json.loads(self.rfile.read(length))
         if not isinstance(params, dict) or set(params) - set(accepted):
             raise HangarError("unknown parameter")
+        if name in ACCOUNT:
+            return self._account(name, user, params)
         if "kind" in params and params["kind"] not in ("pr", "issue"):
             raise HangarError("kind must be pr or issue")
-        forge = forge_for(params.get("repo"), self.server.local)
+        forge = forge_for(params.get("repo"), self.server.local.as_user(user["name"]))
+        # GitHub and Claude are reached with the server owner's own credentials.
+        if not user["admin"] and (name == "ai" or not isinstance(forge, LocalForge)):
+            return self._fail(403, "only an administrator can use GitHub and AI features")
         if name == "ai":
             from . import ai
             return self._json(ai.run(forge, **params))
         result = getattr(forge, attribute)(**params)
+        if name in ("repo", "create_repo"):
+            result.pop("path", None)  # a folder on the server
         if name in ("repo", "create_repo") and "clone_url" not in result:
             result["clone_url"] = f"http://{host}/{result['name']}.git"
         self._json(result)
 
+    def _account(self, name, user, params):
+        auth = self.server.auth
+        cookie = f"{COOKIE}=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d"
+        if name == "login":
+            account, session = auth.login(params.get("name"), params.get("password"),
+                                          self.client_address[0])
+            return self._json(account, extra=[("Set-Cookie", cookie % (session, SESSION_DAYS * 86400))])
+        if name == "logout":
+            auth.logout(self._session_cookie())
+            return self._json({}, extra=[("Set-Cookie", cookie % ("", 0))])
+        if name == "me":
+            return self._json(user)
+        if name == "tokens":
+            return self._json(auth.list_tokens(user["name"]))
+        if name == "create_token":
+            if self.headers.get("Authorization"):  # revoking a leaked token must end its access
+                return self._fail(403, "sign in with your password to create a token")
+            return self._json({"token": auth.create_token(user["name"], params.get("name"))})
+        auth.revoke_token(user["name"], params.get("id"))
+        self._json(auth.list_tokens(user["name"]))
+
     # git smart HTTP
 
     def _git(self, method, repo, action, query):
+        # Before the repository is looked up, so strangers cannot learn which names exist.
+        if not self._git_user():
+            return self._fail(401, "use an access token as the password",
+                              [("WWW-Authenticate", 'Basic realm="Hangar"')])
         directory = self.server.local.path(repo)
         env = dict(os.environ)
         protocol = self.headers.get("Git-Protocol", "")
@@ -233,6 +319,7 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(port=8470, local=None, quiet=False):
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.local = local or LocalForge()
+    server.auth = Auth(server.local)
     server.quiet = quiet
     return server
 
@@ -242,6 +329,9 @@ def serve(port=8470):
         stop = threading.Event()
         threading.Thread(target=actions.worker, args=(server.local, stop), daemon=True).start()
         print(f"Hangar is at http://127.0.0.1:{server.server_address[1]}  (Ctrl+C to stop)")
+        if not server.auth.has_users():
+            print("No accounts yet, so nobody can log in. Create one: "
+                  "python -m hangar user add NAME --admin")
         try:
             server.serve_forever()
         except KeyboardInterrupt:

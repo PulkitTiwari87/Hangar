@@ -1,10 +1,10 @@
 # Security
 
-Hangar 0.2 is for one person on their own machine.
+Hangar 0.2 runs on one machine and listens there only.
 
 ## Actions run code
 
-When Actions are enabled for a repository, **anyone who can reach the Hangar port can push a workflow and run any command as you**. There is no sandbox or container.
+When Actions are enabled for a repository, **anyone with an account who can push can run any command as you**. There is no sandbox or container.
 
 - They are off by default and can only be enabled from the command line.
 - Jobs do not receive your tokens or keys as environment variables and get a temporary home folder. They can still read any file your account can read.
@@ -16,12 +16,18 @@ When Actions are enabled for a repository, **anyone who can reach the Hangar por
 **Protected against**
 
 - Other machines: the server binds to `127.0.0.1` only.
-- Web pages you visit: the `Host` header is checked (DNS rebinding), and writes need a JSON content type and a matching `Origin`.
+- People and programs without an account: every API call and git request needs a sign-in cookie or an access token.
+- Password guessing: passwords are stored as scrypt hashes, and sign-in locks for five minutes after five wrong tries. Sessions and tokens are stored only as SHA-256 hashes.
+- Web pages you visit: the `Host` header is checked (DNS rebinding), writes need a JSON content type and a matching `Origin`, and the session cookie is `HttpOnly` and `SameSite=Strict`.
+- Use of your GitHub token or Anthropic account by others: only administrators can reach those through the server.
 - Hostile repository content: names, refs and paths are validated, the GUI renders text only, and the CLI strips terminal control characters.
 
 **Not protected against**
 
-- Other users or programs on the same computer. They can reach the port and can read, push and merge.
-- Exposing the port to a network. There is no login or encryption.
+- Anyone who has an account: there are no per-repository permissions yet, so every account can read, push and merge everywhere.
+- Anyone who can read your files: the `hangar` command and the data folder need no sign-in.
+- Exposing the port to a network. There is no HTTPS yet.
+- Other servers on the same host name: a browser sends the session cookie to any port on `127.0.0.1`.
+- Actions: where they are enabled, a job runs as you, so it can read `hangar.db` or create an administrator. The limits on accounts above do not hold against it.
 
 Please report a vulnerability privately to the repository owner, not in a public issue.
