@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hangar</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#repos">Hangar</a>
+    <span id="crumb" class="mono muted"></span>
+    <form id="open" class="open">
+      <input id="open-input" aria-label="Open a repository" placeholder="Open a GitHub repo: owner/name  ( / )">
+    </form>
+  </header>
+  <nav id="tabs" class="tabs" hidden></nav>
+  <div id="error" class="banner" role="alert" hidden></div>
+  <main id="main"></main>
+  <script src="/app.js"></script>
+</body>
+</html>

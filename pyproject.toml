@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hangar"
+version = "0.2.0"
+description = "Self-hosted code hosting with a CLI and web GUI, plus GitHub support"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+ai = ["anthropic"]
+actions = ["pyyaml"]
+
+[project.scripts]
+hangar = "hangar.cli:main"
+
+[tool.setuptools]
+packages = ["hangar"]
+
+[tool.setuptools.package-data]
+hangar = ["web/*"]

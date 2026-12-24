@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hangar: your code, your hangar</title>
+<meta name="description" content="Git hosting you run yourself: pull requests, issues and Actions, from a command line or a web GUI. Also works with GitHub repositories.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ink: #0e0f11; --paper: #ffffff; --bone: #ebe9e4; --focus: #77787a;
+    --steel: #191a1c; --steel-2: #28292c; --soft: #b9b8b4;
+    --face: Archivo, "Arial Narrow", "Segoe UI", system-ui, sans-serif;
+    --small: .875rem; --body: 1.0625rem; --lead: clamp(1.15rem, 1rem + .6vw, 1.5rem);
+    --title: clamp(2rem, 1.2rem + 2.2vw, 3rem); --head: clamp(3rem, 1.2rem + 7vw, 8rem); --gap: clamp(16px, 3vw, 40px);
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--ink); color: var(--paper); font: 400 var(--body)/1.5 var(--face); }
+  h1, h2, h3, p, ul, figure, pre { margin: 0; }
+  h1, h2, h3, .wordmark { font-stretch: 62%; font-weight: 900; text-transform: uppercase; letter-spacing: -.005em; word-spacing: .12em; }
+  h1 { line-height: .86; }
+  h2 { font-size: var(--head); line-height: .9; text-wrap: balance; }
+  h3 { font-size: var(--title); line-height: .92; }
+  a { color: inherit; text-decoration: none; }
+  img { display: block; max-width: 100%; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+  code, pre { font: 400 var(--small)/1.7 ui-monospace, Consolas, monospace; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  section { padding: clamp(72px, 10vw, 160px) var(--gap); scroll-margin-top: 64px; }
+
+  .btn { display: inline-block; border: 0; border-radius: 0; cursor: pointer; font: 800 var(--body)/1 var(--face); padding: 15px 22px; background: var(--ink); color: var(--paper); transition: transform .18s, background-color .18s, color .18s; }
+  .btn:hover { transform: translateY(-3px); }
+  .btn:active { transform: translateY(1px); }
+  .btn.go { background: var(--bone); color: var(--ink); }
+
+  nav { position: sticky; top: 0; z-index: 30; height: 64px; display: flex; align-items: center; gap: clamp(16px, 3vw, 36px); padding: 0 var(--gap); background: var(--ink); }
+  nav .wordmark { font-size: var(--title); margin-right: auto; }
+  nav a.link { color: var(--soft); transition: color .18s; }
+  nav a.link:hover { color: var(--paper); }
+  nav .btn { padding: 12px 18px; }
+
+  /* hero: the photograph, then one solid band of black, so the picture carries the colour */
+  .hero { display: flex; flex-direction: column; min-height: calc(100svh - 64px); }
+  .bay { position: relative; flex: 1 1 0; min-height: 130px; overflow: hidden; }
+  .bay img { position: absolute; top: 0; left: 0; width: 120%; max-width: none; height: 100%; object-fit: cover; object-position: 50% 60%; transform-origin: left center; animation: roll 14s cubic-bezier(.2,.6,.2,1) both; }
+  .door { position: absolute; top: 0; bottom: 0; width: 50.2%; background: var(--steel); z-index: 2; }
+  .door::after { content: ""; position: absolute; top: 0; bottom: 0; width: 14px; background: var(--bone); }
+  .door.left { left: 0; animation: open-left 1.3s .35s cubic-bezier(.7,0,.2,1) forwards; }
+  .door.right { right: 0; animation: open-right 1.3s .35s cubic-bezier(.7,0,.2,1) forwards; }
+  .door.left::after { right: 0; }
+  .door.right::after { left: 0; }
+  @keyframes open-left { to { transform: translateX(-101%); visibility: hidden; } }
+  @keyframes open-right { to { transform: translateX(101%); visibility: hidden; } }
+  @keyframes roll { from { transform: scale(1.14); } to { transform: scale(1); } }
+  @keyframes lift { from { opacity: 0; transform: translateY(28px); } }
+  .band { background: var(--ink); color: var(--bone); padding: clamp(16px, 3svh, 40px) var(--gap); display: grid; grid-template-columns: auto minmax(0, 1fr); gap: clamp(16px, 3vw, 56px); align-items: end; }
+  .band h1 { font-size: clamp(3.25rem, min(11.5vw, 19svh), 12rem); }
+  .band h1 span { display: block; white-space: nowrap; animation: lift .8s .5s both; }
+  .band h1 span + span { animation-delay: .62s; }
+  .pitch { justify-self: end; max-width: 30ch; animation: lift .8s .75s both; }
+  .pitch p { font-size: var(--lead); line-height: 1.35; font-weight: 500; margin-bottom: 18px; }
+
+  /* the departures board */
+  .departures { background: var(--bone); color: var(--ink); }
+  .intro { max-width: 46ch; margin-top: 20px; font-size: var(--lead); color: #47474a; }
+  .board { margin-top: 48px; color: var(--bone); background: var(--steel); padding: clamp(14px, 2.4vw, 32px); }
+  .row { display: grid; grid-template-columns: 14fr 13fr 8fr; gap: 12px clamp(12px, 3vw, 48px); padding: 10px 0; }
+  .row.head { color: var(--soft); font-size: var(--small); padding-bottom: 2px; }
+  .flaps { display: flex; gap: 2px; perspective: 400px; font: 800 var(--lead)/1 var(--face); font-stretch: 75%; text-transform: uppercase; }
+  .flaps b { flex: 0 1 1.25em; min-width: 0; height: 2em; display: grid; place-items: center; background: var(--ink); font-weight: 800; }
+  .flaps.done b { color: var(--bone); }
+  .flaps.live b { background: var(--bone); color: var(--ink); }
+  .flaps.wait b { color: #7e7f82; }
+  .flaps b.flip { animation: flip .09s linear; }
+  @keyframes flip { 50% { transform: rotateX(-80deg); } }
+  .controls { display: grid; grid-template-columns: 5fr 7fr; gap: 12px; margin-top: 12px; }
+  .steps { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .steps .btn { text-align: left; min-height: 72px; background: var(--paper); color: var(--ink); font-size: var(--lead); line-height: 1.15; transition: transform .18s; }
+  .steps .btn[aria-pressed="true"] { background: var(--ink); color: var(--bone); }
+  .term { color: var(--bone); background: #000; padding: 22px; min-height: 200px; min-width: 0; }
+  .term .cmd::before { content: "$ "; color: var(--soft); }
+
+  /* inside: a board of unequal tiles on white */
+  .inside { background: var(--paper); color: var(--ink); }
+  .tiles { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; margin-top: 48px; }
+  .tile { padding: clamp(20px, 2.6vw, 40px); background: var(--bone); color: var(--ink); display: flex; flex-direction: column; justify-content: flex-end; gap: 18px; min-width: 0; }
+  .tile p { max-width: 30ch; font-size: var(--lead); line-height: 1.35; }
+  .tile.dark { background: #111316; color: var(--paper); }
+  .tile.shot { padding: clamp(10px, 1.4vw, 20px); justify-content: center; overflow: hidden; }
+  .tile.shot img { width: 100%; height: auto; filter: grayscale(1); transition: transform .5s, filter .5s; }
+  .tile.shot:hover img { transform: scale(1.025); filter: none; }
+  .a { grid-column: span 8; grid-row: span 2; }
+  .b, .c { grid-column: span 4; }
+  .d { grid-column: span 5; }
+  .e { grid-column: span 7; }
+  .f { grid-column: span 8; }
+  .g { grid-column: span 4; }
+  .h, .i { grid-column: span 6; }
+
+  /* built with */
+  .made { background: var(--ink); color: var(--bone); }
+  .stripe { display: flex; height: clamp(90px, 16vw, 220px); margin-top: 48px; }
+  .stripe span { transform-origin: left; transition: transform 1.1s cubic-bezier(.2,.7,.2,1); }
+  .js .stripe:not(.in) span { transform: scaleX(0); }
+  .legend { display: flex; flex-wrap: wrap; gap: 20px clamp(32px, 6vw, 100px); margin-top: 28px; }
+  .legend div { font-size: var(--lead); }
+  .legend b { font-weight: 900; margin-right: 6px; }
+  .legend i { display: inline-block; width: 16px; height: 16px; margin-right: 8px; vertical-align: -2px; }
+  .parts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px; margin-top: 72px; }
+  .parts p { font-size: var(--lead); line-height: 1.4; }
+  .parts strong { display: block; font-weight: 800; }
+
+  /* roll out */
+  .rollout { display: grid; grid-template-columns: 1fr 1fr; background: var(--bone); color: var(--ink); padding: 0; }
+  .rollout figure { min-height: 320px; position: relative; overflow: hidden; }
+  .rollout figure img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 62% 50%; transition: transform 1.6s cubic-bezier(.2,.7,.2,1); }
+  .js .rollout figure:not(.in) img { transform: scale(1.18); }
+  .rollout .how { padding: clamp(56px, 8vw, 130px) var(--gap); min-width: 0; }
+  .how p { max-width: 40ch; margin-top: 20px; font-size: var(--lead); line-height: 1.4; }
+  .lines { background: var(--ink); color: var(--paper); padding: 24px; margin: 32px 0 16px; }
+
+  /* questions */
+  .faq { background: var(--paper); color: var(--ink); }
+  .qa { display: grid; grid-template-columns: 5fr 6fr; gap: 12px 8%; padding-top: clamp(40px, 6vw, 80px); }
+  .qa p { font-size: var(--lead); line-height: 1.45; max-width: 44ch; }
+
+  footer { background: var(--ink); padding: clamp(72px, 10vw, 140px) var(--gap) 0; overflow: hidden; }
+  .close { display: flex; justify-content: space-between; align-items: end; flex-wrap: wrap; gap: 28px; }
+  .credits { display: grid; gap: 6px; margin-top: 56px; color: var(--soft); font-size: var(--small); max-width: 90ch; }
+  .credits a { text-decoration: underline; }
+  .giant { font-size: 30vw; word-spacing: 0; line-height: .78; margin-top: 40px; white-space: nowrap; color: var(--bone); transform: translateY(8%); text-align: center; }
+
+  .js .rise { opacity: 0; transform: translateY(32px); transition: opacity .6s, transform .6s; transition-delay: var(--d, 0s); }
+  .js .rise.in { opacity: 1; transform: none; }
+
+  @media (max-width: 900px) {
+    nav a.link { display: none; }
+    .controls, .rollout { grid-template-columns: minmax(0, 1fr); }
+    .a, .b, .c, .d, .e, .f, .g, .h, .i { grid-column: span 12; grid-row: auto; }
+    .parts { grid-template-columns: 1fr 1fr; }
+    .qa { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 700px) {
+    .band { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .band h1 { font-size: clamp(3rem, min(16vw, 13svh), 7rem); }
+    .pitch { justify-self: start; }
+    .pitch p { margin-bottom: 14px; }
+    .row { grid-template-columns: auto auto; justify-content: space-between; }
+    .row > :first-child { grid-column: 1 / -1; }
+    .row.head { display: none; }
+    .flaps { gap: 1px; font-size: var(--small); }
+    .flaps b { flex: none; width: 1.08em; }
+    .row + .row { padding-top: 18px; }
+    .parts { grid-template-columns: minmax(0, 1fr); }
+    .steps .btn { font-size: var(--body); min-height: 60px; }
+  }
+  @media (max-width: 700px) and (max-height: 560px) {
+    .bay { min-height: 90px; }
+    .band { padding-top: 12px; padding-bottom: 12px; gap: 8px; }
+    .band h1 { font-size: 2.75rem; }
+    .pitch p { font-size: var(--body); margin-bottom: 10px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+    .door { display: none; }
+    .js .rise { opacity: 1; transform: none; }
+    .js .stripe:not(.in) span, .js .rollout figure:not(.in) img { transform: none; }
+  }
+</style>
+</head>
+<body>
+<nav>
+  <a class="wordmark" href="#top">Hangar</a>
+  <a class="link" href="#board">How it works</a>
+  <a class="link" href="#inside">Inside</a>
+  <a class="link" href="#faq">Questions</a>
+  <a class="btn go" href="#run">Run it</a>
+</nav>
+
+<main id="top">
+  <header class="hero">
+    <div class="bay">
+      <img src="assets/norge-1926.jpg" width="1920" height="1357" fetchpriority="high" alt="The airship Norge being walked out of its hangar by a crowd of people, 1926">
+      <div class="door left" aria-hidden="true"></div>
+      <div class="door right" aria-hidden="true"></div>
+    </div>
+    <div class="band">
+      <h1><span>Your code.</span> <span>Your hangar.</span></h1>
+      <div class="pitch">
+        <p>Git hosting you run on your own machine, with pull requests, issues and Actions.</p>
+        <a class="btn go" href="#run">Run it in three lines</a>
+      </div>
+    </div>
+  </header>
+
+  <section class="departures" id="board">
+    <h2 class="rise">Watch a change take off</h2>
+    <p class="intro rise" style="--d:.08s">Press a step. The board shows what changes in Hangar, and the terminal shows the command that does it.</p>
+
+    <div class="board rise" data-ui style="--d:.16s">
+      <div class="row head" aria-hidden="true"><span>What</span><span>Where</span><span>Status</span></div>
+      <div id="rows" aria-hidden="true"></div>
+    </div>
+    <p id="said" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)"></p>
+
+    <div class="controls">
+      <div class="steps" role="group" aria-label="Choose a step">
+        <button type="button" class="btn" data-step="0" aria-pressed="true">Push your code</button>
+        <button type="button" class="btn" data-step="1" aria-pressed="false">Open a pull request</button>
+        <button type="button" class="btn" data-step="2" aria-pressed="false">Run Actions</button>
+        <button type="button" class="btn" data-step="3" aria-pressed="false">Merge it</button>
+      </div>
+      <div class="term" data-ui><pre id="output"><span class="cmd">git push -u origin main</span>
+To http://127.0.0.1:8470/demo-service.git
+ * [new branch]      main -> main</pre></div>
+    </div>
+  </section>
+
+  <section class="inside" id="inside">
+    <h2 class="rise">Step inside</h2>
+    <div class="tiles">
+      <figure class="tile shot dark a rise"><img src="assets/gui-pull-request.png" width="1280" height="900" loading="lazy" alt="Hangar pull request page with description, review comment, changed lines, merge button and check results"></figure>
+      <div class="tile b rise" style="--d:.08s"><h3>Ordinary git</h3><p>Clone, fetch and push over HTTP with the git you already have.</p></div>
+      <div class="tile c rise" style="--d:.16s"><h3>Review and merge</h3><p>Diffs, comments, verdicts, labels and a real merge commit, with no checkout.</p></div>
+
+      <div class="tile dark d rise"><h3>Actions at home</h3><p>Runs the run steps in your .github/workflows. Off until you turn it on for a repository, because it is not a sandbox.</p></div>
+      <figure class="tile shot dark e rise" style="--d:.08s"><img src="assets/gui-actions.png" width="1100" height="520" loading="lazy" alt="Hangar Actions page showing one workflow run and its log"></figure>
+
+      <figure class="tile shot dark f rise"><img src="assets/gui-code.png" width="1100" height="720" loading="lazy" alt="Hangar code page with file list, tech stack and rendered README"></figure>
+      <div class="tile g rise" style="--d:.08s"><h3>Find it fast</h3><p>Code search, branches and compare, tags, releases, a rendered README and each repository's tech stack.</p></div>
+
+      <div class="tile h rise"><h3>GitHub too</h3><p>Type owner/name to browse, review and follow GitHub Actions on github.com from the same commands and screens.</p></div>
+      <div class="tile dark i rise" style="--d:.08s"><h3>Claude, on request</h3><p>Summarize or review a pull request. Only then is its diff sent to Anthropic, using your own account.</p></div>
+    </div>
+  </section>
+
+  <section class="made">
+    <h2 class="rise">Very little inside</h2>
+    <div class="stripe" data-ui role="img" aria-label="Python 77.2%, JavaScript 17.6%, CSS 4.8%, HTML 0.5%">
+      <span style="width:77.1%;background:var(--bone)"></span><span style="width:17.6%;background:#9b9a96"></span><span style="width:4.8%;background:#66676a"></span><span style="width:.5%;background:#434447"></span>
+    </div>
+    <div class="legend rise">
+      <div><i style="background:var(--bone)"></i>Python <b>77.2%</b></div>
+      <div><i style="background:#9b9a96"></i>JavaScript <b>17.6%</b></div>
+      <div><i style="background:#66676a"></i>CSS <b>4.8%</b></div>
+      <div><i style="background:#434447"></i>HTML <b>0.5%</b></div>
+    </div>
+    <div class="parts">
+      <div class="rise"><p><strong>Server and CLI</strong> Python standard library only.</p></div>
+      <div class="rise" style="--d:.06s"><p><strong>Git hosting</strong> Your installed git does the object work.</p></div>
+      <div class="rise" style="--d:.12s"><p><strong>Storage</strong> One SQLite file and plain bare repositories.</p></div>
+      <div class="rise"><p><strong>Web GUI</strong> HTML, CSS and JavaScript with no build step.</p></div>
+      <div class="rise" style="--d:.06s"><p><strong>Actions</strong> PyYAML and bash.</p></div>
+      <div class="rise" style="--d:.12s"><p><strong>Design</strong> Screens drawn in Google Stitch.</p></div>
+    </div>
+  </section>
+
+  <section class="rollout" id="run">
+    <figure><img src="assets/zeppelin-1909.jpg" width="1920" height="1376" loading="lazy" alt="A Zeppelin airship leaving its floating hangar on Lake Constance, watched from a rowing boat, 1909"></figure>
+    <div class="how">
+      <h2 class="rise">Roll it out</h2>
+      <p class="rise" style="--d:.08s">From the project folder, with Python 3.10 and git 2.38 or newer.</p>
+      <div class="lines rise" data-ui style="--d:.16s"><pre><code id="install">pip install -e ".[actions]"
+hangar repo create my-project
+hangar serve</code></pre></div>
+      <button type="button" class="btn rise" id="copy" style="--d:.2s">Copy the three lines</button>
+      <p class="rise" style="--d:.24s">Then open http://127.0.0.1:8470 in your browser.</p>
+    </div>
+  </section>
+
+  <section class="faq" id="faq">
+    <h2 class="rise">Straight answers</h2>
+    <div class="qa rise"><h3>Can my team log in?</h3><p>No. There is no login yet. Hangar is for one person on their own machine, so do not expose it to a network.</p></div>
+    <div class="qa rise"><h3>Are Actions safe?</h3><p>They run as you, without a sandbox. They are off by default, get none of your tokens as environment variables, and are only for code you trust.</p></div>
+    <div class="qa rise"><h3>Is this all of GitHub?</h3><p>No. There are no forks, stars, wikis, projects, packages, Pages or organisations.</p></div>
+    <div class="qa rise"><h3>Where is my code?</h3><p>In the .hangar folder in your home directory: bare git repositories and one database file.</p></div>
+  </section>
+</main>
+
+<footer>
+  <div class="close">
+    <h2 class="rise">Keep it close</h2>
+    <a class="btn go rise" href="#run">Run it</a>
+  </div>
+  <div class="credits">
+    <p>Self-hosted, single user, version 0.2. The photographs are historical and do not show this software or its makers.</p>
+    <p><a href="https://commons.wikimedia.org/wiki/File:Norge_airship_being_pulled_out_of_hangar_1926.jpg">Norge airship being pulled out of hangar, 1926</a> by Bain News Service, public domain, via Wikimedia Commons.</p>
+    <p><a href="https://commons.wikimedia.org/w/index.php?curid=11160348">Zeppelin LZ-5 before launch, Lake Constance, 1909</a> by …trialsanderrors, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>, cropped, via Wikimedia Commons.</p>
+  </div>
+  <div class="wordmark giant" aria-hidden="true">Hangar</div>
+</footer>
+
+<script>
+  document.documentElement.classList.add("js");
+  const $ = (id) => document.getElementById(id);
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // The departures board: each step shows what the real command prints and what Hangar then holds.
+  const WIDTHS = [14, 13, 7];
+  const NAMES = [["demo-service", "main"], ["pull request 1", "feature/retry"], ["ci.yml", "run 1"]];
+  const STEPS = [
+    { say: "Code pushed to main.", state: [["pushed", "done"], ["not yet", ""], ["not yet", ""]],
+      command: "git push -u origin main", lines: ["To http://127.0.0.1:8470/demo-service.git", " * [new branch]      main -> main"] },
+    { say: "Pull request 1 is open.", state: [["pushed", "done"], ["open", "live"], ["not yet", ""]],
+      command: 'hangar pr create demo-service -t "Add retry" --head feature/retry', lines: ["Opened #1"] },
+    { say: "The workflow passed.", state: [["pushed", "done"], ["open", "live"], ["success", "done"]],
+      command: "hangar actions run demo-service --ref feature/retry", lines: ["run 1  ci.yml  [success]", "== job test (runs on this machine)", "-- echo checking the client", "checking the client", "", "Actions must be enabled first: hangar actions enable demo-service"] },
+    { say: "Pull request 1 is merged into main.", state: [["updated", "done"], ["merged", "done"], ["success", "done"]],
+      command: "hangar pr merge demo-service 1", lines: ["#1 merge: done (merged)"] },
+  ];
+
+  const cells = NAMES.map((names) => {
+    const row = Object.assign(document.createElement("div"), { className: "row" });
+    const groups = WIDTHS.map((width) => {
+      const group = Object.assign(document.createElement("div"), { className: "flaps" });
+      for (let i = 0; i < width; i++) group.append(document.createElement("b"));
+      row.append(group);
+      return group;
+    });
+    $("rows").append(row);
+    names.forEach((name, i) => write(groups[i], name, false));
+    return groups;
+  });
+
+  // Each cell flips through a few letters before it lands, as a split-flap board does.
+  function write(group, text, animate) {
+    const ABC = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    [...group.children].forEach((cell, i) => {
+      const target = text[i] || " ";
+      clearInterval(cell.timer);
+      if (!animate || still || cell.textContent === target) { cell.textContent = target; return; }
+      let turns = 4 + i % 5;
+      cell.timer = setInterval(() => {
+        cell.classList.remove("flip");
+        void cell.offsetWidth;
+        cell.classList.add("flip");
+        cell.textContent = turns > 0 ? ABC[Math.floor(Math.random() * ABC.length)] : target;
+        if (turns-- <= 0) clearInterval(cell.timer);
+      }, 70 + i * 4);
+    });
+  }
+
+  let typing;
+  function show(index, animate = true) {
+    const step = STEPS[index];
+    step.state.forEach(([text, kind], row) => {
+      const group = cells[row][2];
+      group.className = "flaps " + (kind || "wait");
+      write(group, text, animate);
+    });
+    $("said").textContent = step.say;
+    const cmd = Object.assign(document.createElement("span"), { className: "cmd" });
+    const rest = document.createTextNode("");
+    $("output").replaceChildren(cmd, rest);
+    clearInterval(typing);
+    const finish = () => { cmd.textContent = step.command; rest.textContent = "\n" + step.lines.join("\n"); };
+    if (still || !animate) finish();
+    else {
+      let n = 0;
+      typing = setInterval(() => {
+        cmd.textContent = step.command.slice(0, ++n);
+        if (n >= step.command.length) { clearInterval(typing); finish(); }
+      }, 16);
+    }
+    document.querySelectorAll("[data-step]").forEach((b) => b.setAttribute("aria-pressed", String(+b.dataset.step === index)));
+  }
+  show(0, false);
+
+  // Play the four steps once when the board comes into view; any press takes over.
+  let tour = [], touched = false;
+  document.querySelectorAll("[data-step]").forEach((b) => b.addEventListener("click", () => {
+    touched = true;
+    tour.forEach(clearTimeout);
+    show(+b.dataset.step);
+  }));
+  const boardSeen = new IntersectionObserver(([entry]) => {
+    if (!entry.isIntersecting) return;
+    boardSeen.disconnect();
+    if (!still && !touched) tour = [1, 2, 3].map((step, i) => setTimeout(() => show(step), 2200 * (i + 1)));
+  }, { threshold: .6 });
+  boardSeen.observe(document.querySelector(".board"));
+
+  $("copy").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("install").textContent);
+    $("copy").textContent = "Copied";
+    setTimeout(() => { $("copy").textContent = "Copy the three lines"; }, 1600);
+  });
+
+  const seen = new IntersectionObserver((entries) => entries.forEach((entry) => {
+    if (entry.isIntersecting) { entry.target.classList.add("in"); seen.unobserve(entry.target); }
+  }), { rootMargin: "0px 0px -6% 0px" });
+  document.querySelectorAll(".rise, .stripe, .rollout figure").forEach((el) => seen.observe(el));
+</script>
+</body>
+</html>

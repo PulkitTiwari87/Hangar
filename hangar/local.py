@@ -1,0 +1,366 @@
+"""The self-hosted backend: bare git repos plus SQLite for pull requests and issues."""
+
+import contextlib
+import os
+import sqlite3
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import actions, gitio, stack
+from .gitio import HangarError
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS items (
+    repo TEXT NOT NULL, number INTEGER NOT NULL, kind TEXT NOT NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
+    head TEXT, base TEXT, labels TEXT NOT NULL, merge_sha TEXT,
+    author TEXT NOT NULL, created TEXT NOT NULL,
+    PRIMARY KEY (repo, number));
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, number INTEGER NOT NULL,
+    author TEXT NOT NULL, body TEXT NOT NULL, verdict TEXT, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY, repo TEXT NOT NULL, workflow TEXT NOT NULL, event TEXT NOT NULL,
+    ref TEXT NOT NULL, sha TEXT NOT NULL, status TEXT NOT NULL, log TEXT NOT NULL,
+    created TEXT NOT NULL, finished TEXT);
+CREATE TABLE IF NOT EXISTS releases (
+    repo TEXT NOT NULL, tag TEXT NOT NULL, title TEXT NOT NULL, notes TEXT NOT NULL,
+    created TEXT NOT NULL, PRIMARY KEY (repo, tag));
+"""
+
+VERDICTS = (None, "approve", "request_changes")
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def git_config(key, fallback):
+    proc = subprocess.run(["git", "config", "--global", key], capture_output=True)
+    return proc.stdout.decode("utf-8", "replace").strip() or fallback
+
+
+def required(value, what):
+    if not isinstance(value, str) or not value.strip():
+        raise HangarError(f"{what} is required")
+    return value.strip()
+
+
+class LocalForge:
+    def __init__(self, home=None):
+        self.home = Path(home or os.environ.get("HANGAR_HOME") or Path.home() / ".hangar")
+        self.repos = self.home / "repos"
+        self.repos.mkdir(parents=True, exist_ok=True)
+        with self._db() as db:
+            db.executescript(SCHEMA)
+
+    @contextlib.contextmanager
+    def _db(self, write=False):
+        db = sqlite3.connect(self.home / "hangar.db", timeout=15, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            if db.in_transaction:
+                db.execute("COMMIT")
+        finally:
+            db.close()  # rolls back anything not committed
+
+    def identity(self):
+        return git_config("user.name", "Hangar"), git_config("user.email", "hangar@localhost")
+
+    def path(self, repo):
+        directory = self.repos / f"{gitio.check_name(repo)}.git"
+        # Exact-case match: the file system may ignore case, but SQLite keys do not.
+        if directory.name not in os.listdir(self.repos):
+            raise HangarError(f"no such repository: {repo}", 404)
+        return directory
+
+    # Repositories
+
+    def list_repos(self):
+        directories = [d for d in self.repos.glob("*.git") if d.is_dir()]
+        with ThreadPoolExecutor(8) as pool:  # one git process per repo, run side by side
+            repos = list(pool.map(self._summary, directories))
+        return sorted(repos, key=lambda r: (r["updated"] or "", r["name"]), reverse=True)
+
+    def _summary(self, directory):
+        description = directory / "description"
+        names, updated = gitio.heads(directory)
+        return {
+            "name": directory.name[:-4],
+            "description": description.read_text("utf-8").strip() if description.exists() else "",
+            "default_branch": gitio.default_branch(directory, names),
+            "updated": updated,
+        }
+
+    def create_repo(self, name, description=""):
+        directory = self.repos / f"{gitio.check_name(name)}.git"
+        if directory.exists():
+            raise HangarError(f"repository already exists: {name}", 409)
+        subprocess.run(["git", "init", "--quiet", "--bare", "--initial-branch=main", str(directory)],
+                       check=True, capture_output=True)
+        (directory / "description").write_text((description or "").strip(), "utf-8")
+        return self.get_repo(name)
+
+    def get_repo(self, repo):
+        directory = self.path(repo)
+        return {**self._summary(directory), "branches": gitio.branches(directory),
+                "path": str(directory), "actions": actions.enabled(directory)}
+
+    # Code
+
+    def _ref(self, directory, ref):
+        return ref or gitio.default_branch(directory)
+
+    def tree(self, repo, ref=None, path=""):
+        directory = self.path(repo)
+        if not ref and not gitio.branches(directory):
+            return []
+        return gitio.tree(directory, self._ref(directory, ref), path)
+
+    def blob(self, repo, path, ref=None):
+        directory = self.path(repo)
+        return gitio.blob(directory, self._ref(directory, ref), path)
+
+    def log(self, repo, ref=None, limit=30):
+        directory = self.path(repo)
+        if not ref and not gitio.branches(directory):
+            return []
+        return gitio.log(directory, self._ref(directory, ref), limit)
+
+    def commit(self, repo, sha):
+        return gitio.commit(self.path(repo), sha)
+
+    # Pull requests and issues
+
+    def _row(self, db, repo, kind, number):
+        row = db.execute("SELECT * FROM items WHERE repo=? AND number=? AND kind=?",
+                         (repo, int(number), kind)).fetchone()
+        if not row:
+            raise HangarError(f"no such {kind}: #{number}", 404)
+        return row
+
+    def _item(self, row):
+        item = dict(row)
+        item["labels"] = [label for label in item["labels"].split(",") if label]
+        return item
+
+    def list_items(self, repo, kind, state="open"):
+        self.path(repo)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM items WHERE repo=? AND kind=? AND (?='all' OR state=?) "
+                "ORDER BY number DESC", (repo, kind, state, state)).fetchall()
+        return [self._item(r) for r in rows]
+
+    def get_item(self, repo, kind, number):
+        directory = self.path(repo)
+        with self._db() as db:
+            item = self._item(self._row(db, repo, kind, number))
+            item["comments"] = [dict(c) for c in db.execute(
+                "SELECT author, body, verdict, created FROM comments "
+                "WHERE repo=? AND number=? ORDER BY id", (repo, int(number)))]
+        if kind == "pr":
+            item["diff"] = self._pr_diff(directory, item)
+            item["checks"] = self._checks(directory, repo, item)
+        return item
+
+    def _checks(self, directory, repo, item):
+        """The latest run of each workflow and event for the pull request's head commit."""
+        try:
+            head = (gitio.resolve(directory, item["merge_sha"] + "^2") if item["merge_sha"]
+                    else gitio.resolve(directory, "refs/heads/" + item["head"]))
+        except HangarError:
+            return []
+        latest = {}
+        for run in self.list_runs(repo, sha=head):
+            latest.setdefault((run["workflow"], run["event"]), run)
+        return list(latest.values())
+
+    def _pr_diff(self, directory, item):
+        if item["merge_sha"]:
+            return gitio.diff(directory, item["merge_sha"] + "^1", item["merge_sha"])
+        try:
+            base = gitio.resolve(directory, "refs/heads/" + item["base"])
+            head = gitio.resolve(directory, "refs/heads/" + item["head"])
+        except HangarError:
+            return ""  # a branch was deleted
+        code, out = gitio.run(directory, "merge-base", base, head, ok=(0, 1))
+        return "" if code else gitio.diff(directory, out.decode().strip(), head)
+
+    def _insert(self, repo, kind, title, body, head=None, base=None, labels=()):
+        author = self.identity()[0]
+        with self._db(write=True) as db:
+            number = db.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM items WHERE repo=?",
+                                (repo,)).fetchone()[0]
+            db.execute("INSERT INTO items VALUES (?,?,?,?,?,'open',?,?,?,NULL,?,?)",
+                       (repo, number, kind, title, body or "", head, base,
+                        ",".join(labels), author, now()))
+        return self.get_item(repo, kind, number)
+
+    def create_pr(self, repo, title, head, base=None, body=""):
+        directory = self.path(repo)
+        title = required(title, "title")
+        base = gitio.check_ref(base or gitio.default_branch(directory))
+        head = gitio.check_ref(required(head, "head branch"))
+        if head == base:
+            raise HangarError("head and base must be different branches")
+        for branch in (base, head):
+            gitio.resolve(directory, "refs/heads/" + branch)
+        item = self._insert(repo, "pr", title, body, head, base)
+        sha = gitio.resolve(directory, "refs/heads/" + head)
+        actions.enqueue(self, repo, "refs/heads/" + head, sha, "pull_request", base=base)
+        return item
+
+    def create_issue(self, repo, title, body="", labels=()):
+        self.path(repo)
+        if isinstance(labels, str):
+            labels = labels.split(",")
+        labels = [label.strip() for label in labels if label.strip()]
+        return self._insert(repo, "issue", required(title, "title"), body, labels=labels)
+
+    def comment(self, repo, kind, number, body="", verdict=None):
+        self.path(repo)
+        if verdict not in VERDICTS or (verdict and kind != "pr"):
+            raise HangarError(f"invalid verdict: {verdict}")
+        body = (body or "").strip()
+        if not body and verdict != "approve":
+            raise HangarError("body is required")
+        author = self.identity()[0]
+        with self._db(write=True) as db:
+            row = self._row(db, repo, kind, number)
+            if verdict and row["state"] != "open":
+                raise HangarError("only an open pull request can be reviewed", 409)
+            db.execute("INSERT INTO comments (repo, number, author, body, verdict, created) "
+                       "VALUES (?,?,?,?,?,?)", (repo, int(number), author, body, verdict, now()))
+        return self.get_item(repo, kind, number)
+
+    def set_state(self, repo, kind, number, state):
+        """Allowed: open <-> closed. `merged` is final and only merge_pr reaches it."""
+        self.path(repo)
+        if state not in ("open", "closed"):
+            raise HangarError(f"invalid state: {state}")
+        with self._db(write=True) as db:
+            row = self._row(db, repo, kind, number)
+            if row["state"] == "merged" or row["state"] == state:
+                raise HangarError(f"cannot change a {row['state']} {kind} to {state}", 409)
+            db.execute("UPDATE items SET state=? WHERE repo=? AND number=?",
+                       (state, repo, int(number)))
+        return self.get_item(repo, kind, number)
+
+    def merge_pr(self, repo, number):
+        directory = self.path(repo)
+        identity = self.identity()
+        with self._db(write=True) as db:  # the write lock also serialises merges
+            row = self._row(db, repo, "pr", number)
+            if row["state"] != "open":
+                raise HangarError(f"cannot merge a {row['state']} pull request", 409)
+            message = f"Merge pull request #{row['number']} from {row['head']}\n\n{row['title']}"
+            sha = gitio.merge(directory, row["base"], row["head"], message, identity)
+            db.execute("UPDATE items SET state='merged', merge_sha=? WHERE repo=? AND number=?",
+                       (sha, repo, int(number)))
+        # A merge moves the branch without a push, so queue the push workflows here.
+        actions.enqueue(self, repo, "refs/heads/" + row["base"], sha, "push")
+        return self.get_item(repo, "pr", number)
+
+    def pushed(self, repo, before):
+        """Queue workflows for every branch or tag that a push created or moved."""
+        directory = self.path(repo)
+        with self._db() as db:
+            open_prs = db.execute(
+                "SELECT head, base FROM items WHERE repo=? AND kind='pr' AND state='open'",
+                (repo,)).fetchall()
+        for ref, sha in gitio.refs(directory).items():
+            if before.get(ref) != sha:
+                actions.enqueue(self, repo, ref, sha, "push")
+                for pr in open_prs:
+                    if ref == "refs/heads/" + pr["head"]:
+                        actions.enqueue(self, repo, ref, sha, "pull_request", base=pr["base"])
+
+    # Actions
+
+    def list_runs(self, repo, sha=None):
+        self.path(repo)
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT id, workflow, event, ref, sha, status, created, finished FROM runs "
+                "WHERE repo=? AND (? IS NULL OR sha=?) ORDER BY id DESC LIMIT 100",
+                (repo, sha, sha)).fetchall()
+        return [{**dict(r), "branch": r["ref"].split("/", 2)[-1]} for r in rows]
+
+    def get_run(self, repo, id):
+        self.path(repo)
+        with self._db() as db:
+            row = db.execute("SELECT * FROM runs WHERE repo=? AND id=?", (repo, int(id))).fetchone()
+        if not row:
+            raise HangarError(f"no such run: {id}", 404)
+        return {**dict(row), "branch": row["ref"].split("/", 2)[-1]}
+
+    def run_workflow(self, repo, ref=None, workflow=None):
+        directory = self.path(repo)
+        actions.require_enabled(directory, repo)
+        branch = ref or gitio.default_branch(directory)
+        sha = gitio.resolve(directory, "refs/heads/" + gitio.check_ref(branch))
+        ids = actions.queue_manual(self, repo, "refs/heads/" + branch, sha, workflow)
+        return {"queued": ids}
+
+    def rerun(self, repo, id):
+        run = self.get_run(repo, id)
+        actions.require_enabled(self.path(repo), repo)
+        return {"queued": [actions._insert(self, repo, run["workflow"], run["event"], run["ref"],
+                                           run["sha"])]}
+
+    # Tech stack, releases, search, compare
+
+    def stack(self, repo, ref=None):
+        directory = self.path(repo)
+        if not ref and not gitio.branches(directory):
+            return {"languages": [], "tools": []}
+        ref = self._ref(directory, ref)
+
+        def read(path):
+            return gitio.blob(directory, ref, path)["text"]
+
+        return stack.detect(gitio.files(directory, ref), read)
+
+    def search(self, repo, query, ref=None):
+        directory = self.path(repo)
+        if not ref and not gitio.branches(directory):
+            return []
+        return gitio.grep(directory, self._ref(directory, ref), query)
+
+    def compare(self, repo, base, head):
+        directory = self.path(repo)
+        base_sha = gitio.resolve(directory, base)
+        head_sha = gitio.resolve(directory, head)
+        code, out = gitio.run(directory, "merge-base", base_sha, head_sha, ok=(0, 1))
+        return {"commits": gitio.log(directory, head_sha, 100, since=base_sha),
+                "diff": "" if code else gitio.diff(directory, out.decode().strip(), head_sha)}
+
+    def list_releases(self, repo):
+        directory = self.path(repo)
+        with self._db() as db:
+            notes = {r["tag"]: dict(r) for r in db.execute(
+                "SELECT tag, title, notes FROM releases WHERE repo=?", (repo,))}
+        return [{"tag": t["name"], "sha": t["sha"], "date": t["date"],
+                 "title": notes.get(t["name"], {}).get("title", t["name"]),
+                 "notes": notes.get(t["name"], {}).get("notes", ""),
+                 "released": t["name"] in notes} for t in gitio.tags(directory)]
+
+    def create_release(self, repo, tag, title="", notes="", ref=None):
+        directory = self.path(repo)
+        tag = gitio.check_ref(required(tag, "tag"))
+        gitio.run(directory, "check-ref-format", "refs/tags/" + tag)
+        if tag not in [t["name"] for t in gitio.tags(directory)]:
+            sha = gitio.resolve(directory, self._ref(directory, ref))
+            gitio.run(directory, "tag", tag, sha)
+        with self._db(write=True) as db:
+            if db.execute("SELECT 1 FROM releases WHERE repo=? AND tag=?", (repo, tag)).fetchone():
+                raise HangarError(f"release already exists: {tag}", 409)
+            db.execute("INSERT INTO releases (repo, tag, title, notes, created) VALUES (?,?,?,?,?)",
+                       (repo, tag, (title or "").strip() or tag, notes or "", now()))
+        return self.list_releases(repo)

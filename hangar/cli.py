@@ -1,0 +1,310 @@
+"""The `hangar` command."""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+
+from . import __version__, forge_for
+from .gitio import HangarError
+
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def clean(value):
+    """Strip control characters so repo content cannot drive the terminal."""
+    return _CONTROL.sub("", str("" if value is None else value))
+
+
+def table(rows, *columns):
+    if not rows:
+        print("Nothing here yet.")
+        return
+    cells = [[clean(r.get(c)).replace("\n", " ")[:80] for c in columns] for r in rows]
+    widths = [max(len(row[i]) for row in cells) for i in range(len(columns))]
+    for row in cells:
+        print("  ".join(v.ljust(w) for v, w in zip(row, widths)).rstrip())
+
+
+def show_diff(diff):
+    colors = {"+": "\x1b[32m", "-": "\x1b[31m", "@": "\x1b[36m"}
+    tty = sys.stdout.isatty()
+    for line in clean(diff).split("\n"):
+        color = colors.get(line[:1]) if tty else None
+        print(f"{color}{line}\x1b[0m" if color else line)
+
+
+def show_item(item):
+    print(f"#{item['number']} {clean(item['title'])}  [{item['state']}]")
+    if item.get("head"):
+        print(f"{clean(item['head'])} -> {clean(item['base'])}")
+    if item.get("labels"):
+        print("labels: " + clean(", ".join(item["labels"])))
+    print(f"by {clean(item['author'])} on {item['created']}")
+    if item.get("body"):
+        print("\n" + clean(item["body"]))
+    for c in item.get("comments", []):
+        verdict = f" [{c['verdict']}]" if c.get("verdict") else ""
+        print(f"\n-- {clean(c['author'])}{verdict} {c['created']}\n{clean(c['body'])}")
+
+
+def emit(args, result, render):
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        render(result)
+
+
+# Commands
+
+def cmd_serve(args):
+    from .server import serve
+    serve(args.port)
+
+
+def cmd_repo(args):
+    if args.action == "create":
+        repo = forge_for(None).create_repo(args.name, args.description)
+        emit(args, repo, lambda r: print(
+            f"Created {r['name']}\n  git remote add origin http://127.0.0.1:8470/{r['name']}.git\n"
+            f"  git push -u origin {r['default_branch']}\n"
+            "  (with `hangar serve` running; change 8470 if you use another port)"))
+    elif args.action == "list":
+        forge = forge_for("github/" if args.github else None)
+        emit(args, forge.list_repos(),
+             lambda rs: table(rs, "name", "default_branch", "updated", "description"))
+    elif args.action == "view":
+        forge = forge_for(args.name)
+        emit(args, forge.get_repo(args.name), lambda r: table(
+            [{"k": k, "v": ", ".join(v) if isinstance(v, list) else v} for k, v in r.items()],
+            "k", "v"))
+    else:  # clone
+        source = forge_for(args.name).get_repo(args.name)
+        target = [args.directory] if args.directory else [args.name.split("/")[-1]]
+        url = source.get("path") or source["clone_url"]
+        return subprocess.run(["git", "clone", "--", url, *target]).returncode
+
+
+def cmd_browse(args):
+    forge = forge_for(args.repo)
+    path = args.path.strip("/")
+    try:
+        entries = forge.tree(args.repo, ref=args.ref, path=path)
+    except HangarError:
+        if not path:
+            raise
+        emit(args, forge.blob(args.repo, path, ref=args.ref), lambda b: print(
+            clean(b["text"]) if b["text"] is not None else f"(binary or large file, {b['size']} bytes)"))
+        return
+    emit(args, entries, lambda es: table(
+        [{**e, "name": e["name"] + ("/" if e["type"] == "dir" else "")} for e in es],
+        "name", "size"))
+
+
+def cmd_log(args):
+    commits = forge_for(args.repo).log(args.repo, ref=args.ref, limit=args.limit)
+    emit(args, commits, lambda cs: table(
+        [{**c, "sha": c["sha"][:10], "date": c["date"][:10]} for c in cs],
+        "sha", "date", "author", "subject"))
+
+
+def cmd_show(args):
+    def render(c):
+        print(f"commit {c['sha']}\n{clean(c['author'])}  {c['date']}\n\n  {clean(c['subject'])}\n")
+        show_diff(c["diff"])
+    emit(args, forge_for(args.repo).commit(args.repo, args.sha), render)
+
+
+def cmd_item(args):
+    """Shared by `pr` and `issue`."""
+    repo, kind, action = args.repo, args.kind, args.action
+    forge = forge_for(repo)
+    if action == "list":
+        return emit(args, forge.list_items(repo, kind, state=args.state),
+                    lambda items: table(items, "number", "state", "title", "author"))
+    if action == "create":
+        if kind == "pr":
+            item = forge.create_pr(repo, args.title, args.head, base=args.base, body=args.body)
+        else:
+            item = forge.create_issue(repo, args.title, body=args.body, labels=args.label)
+        return emit(args, item, lambda i: print(f"Opened #{i['number']}"))
+    number = args.number
+    if action == "view":
+        item = forge.get_item(repo, kind, number)
+        item.pop("diff", None)
+        return emit(args, item, show_item)
+    if action == "diff":
+        return emit(args, forge.get_item(repo, "pr", number), lambda i: show_diff(i["diff"]))
+    if action in ("summarize", "review"):
+        from . import ai
+        result = ai.run(forge, repo, number, action, post=args.post)
+        return emit(args, result, lambda r: print(clean(r["text"])))
+    if action == "merge":
+        item = forge.merge_pr(repo, number)
+    elif action in ("close", "reopen"):
+        item = forge.set_state(repo, kind, number, "closed" if action == "close" else "open")
+    else:
+        verdict = {"approve": "approve", "request-changes": "request_changes"}.get(action)
+        item = forge.comment(repo, kind, number, body=args.body, verdict=verdict)
+    emit(args, item, lambda i: print(f"#{i['number']} {action}: done ({i['state']})"))
+
+
+def cmd_actions(args):
+    from . import actions
+    repo, action = args.repo, args.action
+    forge = forge_for(repo)
+    if action in ("enable", "disable"):
+        if "/" in repo:
+            raise HangarError("GitHub Actions is switched on and off on github.com")
+        actions.set_enabled(forge.path(repo), action == "enable")
+        print(f"Actions {action}d for {repo}.")
+        if action == "enable":
+            print("Workflows in this repository now run on this computer, as you, without a "
+                  "sandbox.\nAnyone who can reach the Hangar port can push one.\n"
+                  "Only pushes to the http:// address start runs, not pushes to the folder path.")
+        return 0
+    if action == "list":
+        return emit(args, forge.list_runs(repo), lambda rs: table(
+            rs, "id", "status", "workflow", "event", "branch", "created"))
+    if action == "view":
+        return emit(args, forge.get_run(repo, args.id), lambda r: print(
+            f"run {r['id']}  {clean(r['workflow'])}  [{r['status']}]\n\n{clean(r['log'])}"))
+    if action == "run":
+        result = forge.run_workflow(repo, ref=args.ref, workflow=args.workflow)
+    else:
+        result = forge.rerun(repo, args.id)
+    if "/" in repo:
+        return print("Asked GitHub to run it. See: hangar actions list " + repo)
+    failed = 0
+    for run_id in result["queued"]:
+        run = actions.finish(forge, repo, run_id)
+        failed += run["status"] != "success"
+        print(f"run {run_id}  {clean(run['workflow'])}  [{run['status']}]\n{clean(run['log'])}")
+    return 1 if failed else 0
+
+
+def cmd_stack(args):
+    def render(s):
+        table(s["languages"], "name", "percent")
+        print("tools: " + (clean(", ".join(s["tools"])) or "none detected"))
+    emit(args, forge_for(args.repo).stack(args.repo, ref=args.ref), render)
+
+
+def cmd_search(args):
+    results = forge_for(args.repo).search(args.repo, args.query, ref=args.ref)
+    emit(args, results, lambda rs: table(
+        [{**r, "where": r["path"] + (f":{r['line']}" if r["line"] else "")} for r in rs],
+        "where", "text"))
+
+
+def cmd_compare(args):
+    def render(c):
+        table([{**x, "sha": x["sha"][:10]} for x in c["commits"]], "sha", "author", "subject")
+        show_diff(c["diff"])
+    emit(args, forge_for(args.repo).compare(args.repo, args.base, args.head), render)
+
+
+def cmd_release(args):
+    forge = forge_for(args.repo)
+    if args.action == "create":
+        releases = forge.create_release(args.repo, args.tag, title=args.title, notes=args.notes,
+                                        ref=args.ref)
+    else:
+        releases = forge.list_releases(args.repo)
+    emit(args, releases, lambda rs: table(rs, "tag", "title", "date"))
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="hangar", description="Code hosting from your terminal.")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--json", action="store_true", help="print JSON")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def add(subparsers, name, func, help, *arguments, **defaults):
+        p = subparsers.add_parser(name, help=help)
+        for flags, options in arguments:
+            p.add_argument(*flags, **options)
+        p.set_defaults(func=func, **defaults)
+
+    def arg(*flags, **options):
+        return flags, options
+
+    add(commands, "serve", cmd_serve, "start the web GUI and git server",
+        arg("--port", type=int, default=8470))
+
+    repo = commands.add_parser("repo", help="repositories").add_subparsers(dest="action", required=True)
+    add(repo, "create", cmd_repo, "create a repository",
+        arg("name"), arg("-d", "--description", default=""))
+    add(repo, "list", cmd_repo, "list repositories",
+        arg("--github", action="store_true", help="your GitHub repositories"))
+    add(repo, "view", cmd_repo, "show one repository", arg("name"))
+    add(repo, "clone", cmd_repo, "clone a repository", arg("name"), arg("directory", nargs="?"))
+
+    add(commands, "browse", cmd_browse, "list a directory or print a file",
+        arg("repo"), arg("path", nargs="?", default=""), arg("--ref"))
+    add(commands, "log", cmd_log, "commit history",
+        arg("repo"), arg("--ref"), arg("-n", "--limit", type=int, default=20))
+    add(commands, "show", cmd_show, "show a commit", arg("repo"), arg("sha"))
+
+    repo_arg, number = arg("repo"), arg("number", type=int)
+    body = arg("-b", "--body", default="")
+
+    runs = commands.add_parser("actions", help="workflow runs").add_subparsers(
+        dest="action", required=True)
+    run_id = arg("id", type=int)
+    add(runs, "enable", cmd_actions, "let this repository run workflows here", repo_arg)
+    add(runs, "disable", cmd_actions, "stop running workflows", repo_arg)
+    add(runs, "list", cmd_actions, "recent runs", repo_arg)
+    add(runs, "view", cmd_actions, "one run with its log", repo_arg, run_id)
+    add(runs, "run", cmd_actions, "run workflows now", repo_arg, arg("--workflow"), arg("--ref"))
+    add(runs, "rerun", cmd_actions, "run one again", repo_arg, run_id)
+
+    add(commands, "stack", cmd_stack, "languages and tools used", repo_arg, arg("--ref"))
+    add(commands, "search", cmd_search, "search the code", repo_arg, arg("query"), arg("--ref"))
+    add(commands, "compare", cmd_compare, "compare two branches or tags",
+        repo_arg, arg("base"), arg("head"))
+    release = commands.add_parser("release", help="tags and releases").add_subparsers(
+        dest="action", required=True)
+    add(release, "list", cmd_release, "list releases and tags", repo_arg)
+    add(release, "create", cmd_release, "publish a release", repo_arg, arg("tag"),
+        arg("-t", "--title", default=""), arg("-n", "--notes", default=""), arg("--ref"))
+    for kind, label in (("pr", "pull requests"), ("issue", "issues")):
+        sub = commands.add_parser(kind, help=label).add_subparsers(dest="action", required=True)
+        states = ["open", "closed", "all"] + (["merged"] if kind == "pr" else [])
+        add(sub, "list", cmd_item, f"list {label}",
+            repo_arg, arg("--state", default="open", choices=states), kind=kind)
+        create = [repo_arg, arg("-t", "--title", required=True), body]
+        if kind == "pr":
+            create += [arg("--head", required=True, help="branch to merge"), arg("--base")]
+        else:
+            create += [arg("-l", "--label", action="append", default=[])]
+        add(sub, "create", cmd_item, "open one", *create, kind=kind)
+        add(sub, "view", cmd_item, "show one with comments", repo_arg, number, kind=kind)
+        add(sub, "comment", cmd_item, "comment", repo_arg, number, body, kind=kind)
+        add(sub, "close", cmd_item, "close", repo_arg, number, kind=kind)
+        add(sub, "reopen", cmd_item, "reopen", repo_arg, number, kind=kind)
+        if kind == "pr":
+            add(sub, "diff", cmd_item, "show the diff", repo_arg, number, kind=kind)
+            add(sub, "approve", cmd_item, "approve", repo_arg, number, body, kind=kind)
+            add(sub, "request-changes", cmd_item, "request changes",
+                repo_arg, number, body, kind=kind)
+            add(sub, "merge", cmd_item, "merge", repo_arg, number, kind=kind)
+            post = arg("--post", action="store_true", help="also post it as a comment")
+            add(sub, "summarize", cmd_item, "Claude summary (sends the diff to Anthropic)",
+                repo_arg, number, post, kind=kind)
+            add(sub, "review", cmd_item, "Claude review (sends the diff to Anthropic)",
+                repo_arg, number, post, kind=kind)
+    return parser
+
+
+def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args) or 0
+    except HangarError as error:
+        print(f"hangar: {clean(error)}", file=sys.stderr)
+        return 1
