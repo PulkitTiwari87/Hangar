@@ -175,16 +175,19 @@ class Access:
         return [n for n in names if levels is None or n in levels]
 
     def annotate(self, user, repos):
-        """Add role, owner, visibility and stars to repository summaries."""
+        """Add role, owner, visibility, stars and the parent (if readable) to repository summaries."""
         with self.forge._db() as db:
             levels = {} if user["admin"] else self._levels(db, user)
             owners = self._owners(db)
             counts = dict(db.execute(
                 "SELECT repo, COUNT(*) FROM stars JOIN users ON users.id=stars.user_id GROUP BY repo"))
             mine = {r[0] for r in db.execute("SELECT repo FROM stars WHERE user_id=?", (user["id"],))}
+            parents = dict(db.execute("SELECT repo, parent FROM forks"))
         for repo in repos:
             name = repo["name"]
             owner, visibility = owners.get(name, (None, "private"))
+            parent = parents.get(name)
+            repo["parent"] = parent if parent and (user["admin"] or parent in levels) else None
             repo.update(role=_NAMES.get(ROLES["admin"] if user["admin"] else levels.get(name, 0)),
                         owner=owner, visibility=visibility, stars=counts.get(name, 0),
                         starred=name in mine)

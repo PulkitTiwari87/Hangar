@@ -12,11 +12,12 @@ A repository called `name` is hosted by you; `owner/name` is on GitHub.
 - Code search, branches and compare, tags and releases, rendered README
 - Accounts with sign-in and access tokens
 - Organisations, per-repository permissions, stars and project boards
+- Forks, pull requests from forks, and a wiki in each repository
 - Tech stack of each repository: languages and tools
 - Claude summaries and reviews of pull requests (optional)
 - No framework and no database server
 
-Hangar is a working name, and this is version 0.2: **it listens on your own machine only.** It covers the everyday parts of GitHub, not all of it: there are no forks, wikis, packages or Pages yet.
+Hangar is a working name, and this is version 0.2: **it listens on your own machine only.** It covers the everyday parts of GitHub, not all of it: there are no packages or Pages yet.
 
 ## Requirements
 
@@ -102,6 +103,36 @@ hangar star add USER REPO | remove USER REPO | list USER
 hangar project create REPO "Title" | list REPO | show REPO ID | add REPO ID --item 3 (or --note "text")
 hangar project move REPO ID CARD todo|doing|done | remove REPO ID CARD | delete REPO ID
 ```
+
+## Forks and wiki
+
+**A fork** is a full copy of a hosted repository under a new name, which you or an organisation you own then owns. Anyone who can read a repository can fork it. The fork starts private, with Actions off, and carries branches and tags but not issues or the wiki.
+
+```
+hangar repo fork my-project my-copy --owner bob
+git push origin my-fix                                   # in a clone of my-copy
+hangar pr create my-project -t "Fix it" --head my-copy:my-fix
+```
+
+In the GUI, use **Fork** on the code page, then **Open a pull request to it** from your fork.
+
+- You need write access to the fork and read access to the parent to open a pull request from it.
+- What you push to that branch later appears in the open pull request. A merge in the GUI is refused if the branch moved since the page was loaded; `hangar pr merge` takes whatever is newest.
+- An approval is not tied to a commit, so it still shows after more is pushed.
+- Removing someone's access to the parent does not stop their pushes reaching a pull request they already opened. Close it.
+- To try a pull request before merging it: `git fetch origin refs/pull/3/head`.
+- A pull request from a fork never starts Actions. **Merging it does**, if they are on: read the diff first, `.github/workflows` included.
+- Only someone with write access to the parent can close it.
+- A fork is yours to keep: losing access to the parent does not remove it.
+
+**The wiki** is Markdown pages with history, kept in the repository (`refs/wiki/main`). Readers see it; writers edit it. Link pages with `[[Page name]]`.
+
+```
+hangar wiki save my-project Home --file home.md
+hangar wiki list my-project | show my-project Home | history my-project Home | delete my-project Home
+```
+
+Pages are edited in the GUI or with these commands; git cannot fetch or push them through the server.
 
 ## Command line
 

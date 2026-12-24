@@ -41,11 +41,12 @@ def check_path(path):
     return path
 
 
-def run(git_dir, *args, env=None, ok=(0,)):
+def run(git_dir, *args, env=None, ok=(0,), input=None):
     """Run git and return (returncode, stdout bytes)."""
     proc = subprocess.run(
         ["git", "--git-dir", str(git_dir), "-c", "core.quotepath=false", *args],
         capture_output=True,
+        input=input,
         env={**os.environ, **env} if env else None,
     )
     if proc.returncode not in ok:
@@ -126,12 +127,14 @@ def blob(git_dir, ref, path):
     }
 
 
-def log(git_dir, ref, limit=30, since=None):
-    """Commits reachable from `ref`; with `since`, only those not reachable from it."""
+def log(git_dir, ref, limit=30, since=None, path=None):
+    """Commits reachable from `ref`; with `since`, only those not reachable from it.
+    With `path`, only the commits that changed that file."""
     sha = resolve(git_dir, ref)
     limit = max(1, min(int(limit), 500))
     span = f"{resolve(git_dir, since)}..{sha}" if since else sha
-    out = text(git_dir, "log", "-z", f"-n{limit}", "--format=%H%x1f%an%x1f%aI%x1f%s", span, "--")
+    out = text(git_dir, "log", "-z", f"-n{limit}", "--format=%H%x1f%an%x1f%aI%x1f%s", span, "--",
+               *([check_path(path)] if path else []))
     return [dict(zip(("sha", "author", "date", "subject"), r.split("\x1f", 3)))
             for r in out.split("\0") if r]
 
@@ -197,15 +200,21 @@ def diff(git_dir, old, new):
     return clip(text(git_dir, "diff", *_DIFF_FLAGS, old, new, "--"))
 
 
-def merge(git_dir, base, head, message, identity):
-    """Merge branch `head` into branch `base` without a working tree. Returns the merge sha."""
+def fetch(git_dir, source, branch, ref):
+    """Copy one branch of the repository at `source` into `ref` here."""
+    run(git_dir, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+        str(source), f"+refs/heads/{check_ref(branch)}:{ref}")
+
+
+def merge(git_dir, base, head_sha, message, identity):
+    """Merge a commit into branch `base` without a working tree. Returns the merge sha."""
     base_sha = resolve(git_dir, "refs/heads/" + check_ref(base))
-    head_sha = resolve(git_dir, "refs/heads/" + check_ref(head))
+    head_sha = resolve(git_dir, head_sha)
     if run(git_dir, "merge-base", "--is-ancestor", head_sha, base_sha, ok=(0, 1))[0] == 0:
-        raise HangarError(f"nothing to merge: {base} already contains {head}")
+        raise HangarError(f"nothing to merge: {base} already contains these commits")
     code, out = run(git_dir, "merge-tree", "--write-tree", base_sha, head_sha, ok=(0, 1))
     if code:
-        raise HangarError(f"merge conflict between {base} and {head}; resolve it and push again", 409)
+        raise HangarError(f"merge conflict with {base}; resolve it on the branch and push again", 409)
     tree_sha = out.decode().split("\n", 1)[0]
     name, email = identity
     env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,

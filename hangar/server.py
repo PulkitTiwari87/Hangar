@@ -52,7 +52,16 @@ API = {
     "create_issue": ("POST", "create_issue", ("repo", "title", "body", "labels"), "read"),
     "comment": ("POST", "comment", ("repo", "kind", "number", "body", "verdict"), "read"),
     "set_state": ("POST", "set_state", ("repo", "kind", "number", "state"), "write"),
-    "merge_pr": ("POST", "merge_pr", ("repo", "number"), "write"),
+    "merge_pr": ("POST", "merge_pr", ("repo", "number", "sha"), "write"),
+    # Also needs write on the fork: see _api.
+    "create_fork_pr": ("POST", "create_fork_pr",
+                       ("repo", "title", "head_repo", "head", "base", "body"), "read"),
+    "fork": ("POST", "fork_repo", ("repo", "name", "owner"), "read"),
+    "forks": ("GET", "forks", ("repo",), "read"),
+    "pages": ("GET", "list_pages", ("repo",), "read"),
+    "page": ("GET", "get_page", ("repo", "page", "revision"), "read"),
+    "save_page": ("POST", "save_page", ("repo", "page", "body", "base"), "write"),
+    "delete_page": ("POST", "delete_page", ("repo", "page"), "write"),
     "ai": ("POST", None, ("repo", "number", "task", "post"), "read"),
     "runs": ("GET", "list_runs", ("repo",), "read"),
     "run": ("GET", "get_run", ("repo", "id"), "read"),
@@ -94,6 +103,9 @@ ACCOUNT = {
     "remove_member": ("POST", ("org", "user")),
 }
 COOKIE = "hangar_session"
+# Hangar writes these itself. The wiki is neither offered nor accepted over git; pull request
+# refs can be fetched (to try a change before merging it) but not pushed.
+HIDDEN_REFS = ("-c", "transfer.hideRefs=refs/wiki", "-c", "receive.hideRefs=refs/pull")
 
 
 def pkt_line(text):
@@ -238,6 +250,8 @@ class Handler(BaseHTTPRequestHandler):
             access.require(user, params.get("repo"), level)
             if name == "comment" and params.get("verdict"):
                 access.require(user, params.get("repo"), "write")
+            if name == "create_fork_pr":  # the branch offered must be the caller's to offer
+                access.require(user, params.get("head_repo"), "write")
         if name == "ai":
             from . import ai
             return self._json(ai.run(forge, **params))
@@ -245,11 +259,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(self._manage(name, user, params))
         if name == "repos":
             return self._json(access.annotate(user, forge.list_repos(access.readable(user))))
+        if name == "forks":
+            names, readable = set(forge.forks(**params)), access.readable(user)
+            if readable is not None:
+                names &= readable
+            return self._json(access.annotate(user, forge.list_repos(names)))
         if name == "create_repo":
             result = self._create_repo(forge, user, params)
+        elif name == "fork":
+            result = self._fork(forge, user, params)
         else:
             result = getattr(forge, attribute)(**params)
-        if name in ("repo", "create_repo"):
+        if name in ("repo", "create_repo", "fork"):
             result.pop("path", None)  # a folder on the server
             if hosted:
                 access.annotate(user, [result])
@@ -269,6 +290,18 @@ class Handler(BaseHTTPRequestHandler):
         result = forge.create_repo(**params)
         access.set_owner(result["name"], owner)
         access.set_visibility(result["name"], visibility)
+        return result
+
+    def _fork(self, forge, user, params):
+        """A copy owned by the caller, or by an organisation they own. It starts private."""
+        access = self.server.access
+        owner = params.get("owner") or user["name"]
+        if not isinstance(owner, str) or not access.can_create_under(user, owner):
+            raise HangarError("you can fork to yourself or an organisation you own", 403)
+        access.check_owner(owner)
+        name = params.get("name") or f"{params.get('repo')}-{owner}"
+        result = forge.fork_repo(params.get("repo"), name)
+        access.set_owner(result["name"], owner)
         return result
 
     def _manage(self, name, user, params):
@@ -359,8 +392,8 @@ class Handler(BaseHTTPRequestHandler):
             if method != "GET" or service not in SERVICES:
                 return self._fail(403, "only the smart HTTP protocol is supported")
             proc = subprocess.run(
-                ["git", service[4:], "--stateless-rpc", "--advertise-refs", str(directory)],
-                capture_output=True, env=env, check=True)
+                ["git", *HIDDEN_REFS, service[4:], "--stateless-rpc", "--advertise-refs",
+                 str(directory)], capture_output=True, env=env, check=True)
             head = b"" if protocol == "version=2" else pkt_line(f"# service={service}\n") + b"0000"
             return self._send(200, head + proc.stdout, f"application/x-{service}-advertisement")
 
@@ -377,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             request.seek(0)
             before = gitio.refs(directory) if action == "git-receive-pack" else None
             proc = subprocess.Popen(
-                ["git", "-c", "receive.fsckObjects=true", action[4:], "--stateless-rpc",
+                ["git", "-c", "receive.fsckObjects=true", *HIDDEN_REFS, action[4:], "--stateless-rpc",
                  str(directory)],
                 stdin=request, stdout=subprocess.PIPE, env=env)
             try:

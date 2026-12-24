@@ -3,8 +3,10 @@
 import contextlib
 import copy
 import os
+import shutil
 import sqlite3
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +14,7 @@ from pathlib import Path
 from . import access, actions, gitio, projects, stack
 from .gitio import HangarError
 from .projects import Projects
+from .wiki import Wiki
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -30,6 +33,9 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS releases (
     repo TEXT NOT NULL, tag TEXT NOT NULL, title TEXT NOT NULL, notes TEXT NOT NULL,
     created TEXT NOT NULL, PRIMARY KEY (repo, tag));
+CREATE TABLE IF NOT EXISTS forks (repo TEXT PRIMARY KEY, parent TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pr_forks (
+    repo TEXT NOT NULL, number INTEGER NOT NULL, head_repo TEXT, PRIMARY KEY (repo, number));
 """
 
 VERDICTS = (None, "approve", "request_changes")
@@ -50,7 +56,7 @@ def required(value, what):
     return value.strip()
 
 
-class LocalForge(Projects):
+class LocalForge(Projects, Wiki):
     actor = None  # the logged-in user on the server; the CLI signs with your git identity
 
     def as_user(self, name):
@@ -129,11 +135,48 @@ class LocalForge(Projects):
             for table in ("projects", "items", "comments", "runs", "releases", "collaborators", "stars"):
                 db.execute(f"DELETE FROM {table} WHERE repo=?", (name,))
             db.execute("DELETE FROM repos WHERE name=?", (name,))
+            db.execute("DELETE FROM forks WHERE repo=? OR parent=?", (name, name))
+            db.execute("DELETE FROM pr_forks WHERE repo=?", (name,))
+            # The row stays: without it such a pull request would look like a local branch.
+            db.execute("UPDATE pr_forks SET head_repo=NULL WHERE head_repo=?", (name,))
 
     def get_repo(self, repo):
         directory = self.path(repo)
         return {**self._summary(directory), "branches": gitio.branches(directory),
-                "path": str(directory), "actions": actions.enabled(directory)}
+                "path": str(directory), "actions": actions.enabled(directory),
+                "parent": self.parent(repo)}
+
+    # Forks
+
+    def parent(self, repo):
+        with self._db() as db:
+            row = db.execute("SELECT parent FROM forks WHERE repo=?", (repo,)).fetchone()
+        return row["parent"] if row else None
+
+    def forks(self, repo):
+        self.path(repo)
+        with self._db() as db:
+            return [r["repo"] for r in db.execute(
+                "SELECT repo FROM forks WHERE parent=? ORDER BY repo", (repo,))]
+
+    def fork_repo(self, repo, name):
+        """A full copy under a new name: branches and tags only, sharing no files."""
+        source = self.path(repo)
+        directory = self.repos / f"{gitio.check_name(name)}.git"
+        if directory.exists():
+            raise HangarError(f"repository already exists: {name}", 409)
+        self._forget(name)  # before there is content that old access rows could reach
+        # --no-local goes through git's transport: only reachable objects, no hard links.
+        subprocess.run(["git", "clone", "--quiet", "--bare", "--no-local", "--",
+                        str(source), str(directory)], check=True, capture_output=True)
+        gitio.run(directory, "remote", "remove", "origin")  # it names a folder on the server
+        shutil.copyfile(source / "HEAD", directory / "HEAD")
+        description = source / "description"
+        (directory / "description").write_text(
+            description.read_text("utf-8") if description.exists() else "", "utf-8")
+        with self._db(write=True) as db:
+            db.execute("INSERT INTO forks (repo, parent) VALUES (?,?)", (name, repo))
+        return self.get_repo(name)
 
     # Code
 
@@ -173,50 +216,83 @@ class LocalForge(Projects):
         item["labels"] = [label for label in item["labels"].split(",") if label]
         return item
 
+    def _from_fork(self, db, item):
+        """Mark a pull request whose branch lives in a fork (`head_repo` is None once it is gone)."""
+        row = db.execute("SELECT head_repo FROM pr_forks WHERE repo=? AND number=?",
+                         (item["repo"], item["number"])).fetchone()
+        item["from_fork"] = row is not None
+        item["head_repo"] = row["head_repo"] if row else None
+        return item
+
     def list_items(self, repo, kind, state="open"):
         self.path(repo)
         with self._db() as db:
             rows = db.execute(
                 "SELECT * FROM items WHERE repo=? AND kind=? AND (?='all' OR state=?) "
                 "ORDER BY number DESC", (repo, kind, state, state)).fetchall()
-        return [self._item(r) for r in rows]
+            return [self._from_fork(db, self._item(r)) for r in rows]
 
     def get_item(self, repo, kind, number):
         directory = self.path(repo)
         with self._db() as db:
-            item = self._item(self._row(db, repo, kind, number))
+            item = self._from_fork(db, self._item(self._row(db, repo, kind, number)))
             item["comments"] = [dict(c) for c in db.execute(
                 "SELECT author, body, verdict, created FROM comments "
                 "WHERE repo=? AND number=? ORDER BY id", (repo, int(number)))]
         if kind == "pr":
-            item["diff"] = self._pr_diff(directory, item)
-            item["checks"] = self._checks(directory, repo, item)
+            item["head_sha"] = head = self._head_sha(directory, item)
+            item["diff"] = self._pr_diff(directory, item, head)
+            item["checks"] = self._checks(repo, head)
+            if item["from_fork"]:
+                item["merge_runs_actions"] = actions.enabled(directory)
         return item
 
-    def _checks(self, directory, repo, item):
-        """The latest run of each workflow and event for the pull request's head commit."""
+    _fetching = threading.Lock()  # two requests must not update the same ref at once
+
+    def _fetch_fork(self, directory, item):
+        """Bring a fork's branch up to date. If it is gone, the last copy stays."""
+        if item["head_repo"] and item["state"] == "open":
+            try:
+                gitio.fetch(directory, self.path(item["head_repo"]), item["head"],
+                            f"refs/pull/{item['number']}/head")
+            except HangarError:
+                pass
+
+    def _head_sha(self, directory, item):
+        """The commit a pull request proposes now, or None."""
         try:
-            head = (gitio.resolve(directory, item["merge_sha"] + "^2") if item["merge_sha"]
-                    else gitio.resolve(directory, "refs/heads/" + item["head"]))
+            if item["merge_sha"]:
+                return gitio.resolve(directory, item["merge_sha"] + "^2")
+            if not item["from_fork"]:
+                return gitio.resolve(directory, "refs/heads/" + item["head"])
+            with self._fetching:
+                self._fetch_fork(directory, item)
+            return gitio.resolve(directory, f"refs/pull/{item['number']}/head")
         except HangarError:
+            return None  # a branch was deleted
+
+    def _checks(self, repo, head):
+        """The latest run of each workflow and event for the pull request's head commit."""
+        if not head:
             return []
         latest = {}
         for run in self.list_runs(repo, sha=head):
             latest.setdefault((run["workflow"], run["event"]), run)
         return list(latest.values())
 
-    def _pr_diff(self, directory, item):
+    def _pr_diff(self, directory, item, head):
         if item["merge_sha"]:
             return gitio.diff(directory, item["merge_sha"] + "^1", item["merge_sha"])
         try:
             base = gitio.resolve(directory, "refs/heads/" + item["base"])
-            head = gitio.resolve(directory, "refs/heads/" + item["head"])
         except HangarError:
-            return ""  # a branch was deleted
+            return ""  # the branch was deleted
+        if not head:
+            return ""
         code, out = gitio.run(directory, "merge-base", base, head, ok=(0, 1))
         return "" if code else gitio.diff(directory, out.decode().strip(), head)
 
-    def _insert(self, repo, kind, title, body, head=None, base=None, labels=()):
+    def _insert(self, repo, kind, title, body, head=None, base=None, labels=(), head_repo=None):
         author = self.identity()[0]
         with self._db(write=True) as db:
             number = db.execute("SELECT COALESCE(MAX(number), 0) + 1 FROM items WHERE repo=?",
@@ -224,7 +300,22 @@ class LocalForge(Projects):
             db.execute("INSERT INTO items VALUES (?,?,?,?,?,'open',?,?,?,NULL,?,?)",
                        (repo, number, kind, title, body or "", head, base,
                         ",".join(labels), author, now()))
+            if head_repo:
+                db.execute("INSERT INTO pr_forks VALUES (?,?,?)", (repo, number, head_repo))
         return self.get_item(repo, kind, number)
+
+    def create_fork_pr(self, repo, title, head_repo, head, base=None, body=""):
+        """A pull request from a fork's branch. It never starts Actions."""
+        directory = self.path(repo)
+        title = required(title, "title")
+        base = gitio.check_ref(base or gitio.default_branch(directory))
+        head = gitio.check_ref(required(head, "head branch"))
+        fork = self.path(required(head_repo, "fork"))
+        if self.parent(head_repo) != repo:
+            raise HangarError(f"{head_repo} is not a fork of {repo}")
+        gitio.resolve(directory, "refs/heads/" + base)
+        gitio.resolve(fork, "refs/heads/" + head)
+        return self._insert(repo, "pr", title, body, head, base, head_repo=head_repo)
 
     def create_pr(self, repo, title, head, base=None, body=""):
         directory = self.path(repo)
@@ -276,19 +367,31 @@ class LocalForge(Projects):
                        (state, repo, int(number)))
         return self.get_item(repo, kind, number)
 
-    def merge_pr(self, repo, number):
+    def merge_pr(self, repo, number, sha=None):
+        """With `sha`, merge only if the branch still is what the caller looked at."""
         directory = self.path(repo)
         identity = self.identity()
         with self._db(write=True) as db:  # the write lock also serialises merges
             row = self._row(db, repo, "pr", number)
             if row["state"] != "open":
                 raise HangarError(f"cannot merge a {row['state']} pull request", 409)
-            message = f"Merge pull request #{row['number']} from {row['head']}\n\n{row['title']}"
-            sha = gitio.merge(directory, row["base"], row["head"], message, identity)
+            item = self._from_fork(db, dict(row))
+            if item["from_fork"]:
+                with self._fetching:
+                    self._fetch_fork(directory, item)
+                head = gitio.resolve(directory, f"refs/pull/{row['number']}/head")
+                source = f"{item['head_repo'] or 'a removed fork'}:{row['head']}"
+            else:
+                head = gitio.resolve(directory, "refs/heads/" + row["head"])
+                source = row["head"]
+            if sha and sha != head:
+                raise HangarError("the branch changed since you looked; reload the pull request", 409)
+            message = f"Merge pull request #{row['number']} from {source}\n\n{row['title']}"
+            merged = gitio.merge(directory, row["base"], head, message, identity)
             db.execute("UPDATE items SET state='merged', merge_sha=? WHERE repo=? AND number=?",
-                       (sha, repo, int(number)))
+                       (merged, repo, int(number)))
         # A merge moves the branch without a push, so queue the push workflows here.
-        actions.enqueue(self, repo, "refs/heads/" + row["base"], sha, "push")
+        actions.enqueue(self, repo, "refs/heads/" + row["base"], merged, "push")
         return self.get_item(repo, "pr", number)
 
     def pushed(self, repo, before):
@@ -296,8 +399,9 @@ class LocalForge(Projects):
         directory = self.path(repo)
         with self._db() as db:
             open_prs = db.execute(
-                "SELECT head, base FROM items WHERE repo=? AND kind='pr' AND state='open'",
-                (repo,)).fetchall()
+                "SELECT head, base FROM items WHERE repo=? AND kind='pr' AND state='open' "
+                "AND number NOT IN (SELECT number FROM pr_forks WHERE repo=?)",
+                (repo, repo)).fetchall()
         for ref, sha in gitio.refs(directory).items():
             if before.get(ref) != sha:
                 actions.enqueue(self, repo, ref, sha, "push")

@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 from . import __version__, forge_for
 from .gitio import HangarError
@@ -39,7 +40,8 @@ def show_diff(diff):
 def show_item(item):
     print(f"#{item['number']} {clean(item['title'])}  [{item['state']}]")
     if item.get("head"):
-        print(f"{clean(item['head'])} -> {clean(item['base'])}")
+        source = f"{item.get('head_repo') or 'removed fork'}:" if item.get("from_fork") else ""
+        print(f"{clean(source + item['head'])} -> {clean(item['base'])}")
     if item.get("labels"):
         print("labels: " + clean(", ".join(item["labels"])))
     print(f"by {clean(item['author'])} on {item['created']}")
@@ -194,6 +196,28 @@ def cmd_project(args):
     emit(args, project, render)
 
 
+def cmd_wiki(args):
+    if "/" in args.repo:
+        raise HangarError("wikis work for hosted repositories only")
+    forge, action = forge_for(args.repo), args.action
+    if action == "list":
+        return emit(args, forge.list_pages(args.repo), lambda ps: table(ps, "page"))
+    if action == "show":
+        return emit(args, forge.get_page(args.repo, args.page), lambda p: print(clean(p["body"])))
+    if action == "history":
+        return emit(args, forge.get_page(args.repo, args.page)["history"], lambda cs: table(
+            [{**c, "sha": c["sha"][:10]} for c in cs], "sha", "date", "author", "subject"))
+    if action == "delete":
+        forge.delete_page(args.repo, args.page)
+        return print(f"Deleted {args.page}.")
+    if args.file:
+        body = Path(args.file).read_text("utf-8")
+    else:
+        body = args.body if args.body is not None else sys.stdin.read()
+    page = forge.save_page(args.repo, args.page, body)
+    emit(args, page, lambda p: print(f"Saved {clean(p['page'])}."))
+
+
 def cmd_repo(args):
     if args.action == "create":
         if args.internal and not args.owner:
@@ -217,6 +241,17 @@ def cmd_repo(args):
         forge = forge_for("github/" if args.github else None)
         emit(args, forge.list_repos(),
              lambda rs: table(rs, "name", "default_branch", "updated", "description"))
+    elif args.action == "fork":
+        access = _access() if args.owner else None
+        if access:
+            access.check_owner(args.owner)
+        repo = forge_for(None).fork_repo(args.name, args.new_name)
+        if access:
+            access.set_owner(repo["name"], args.owner)
+        else:
+            print(f"No owner given, so only server administrators can see it on the server.\n"
+                  f"  hangar access owner {repo['name']} NAME", file=sys.stderr)
+        emit(args, repo, lambda r: print(f"Forked {args.name} into {r['name']}"))
     elif args.action == "view":
         forge = forge_for(args.name)
         emit(args, forge.get_repo(args.name), lambda r: table(
@@ -268,7 +303,12 @@ def cmd_item(args):
                     lambda items: table(items, "number", "state", "title", "author"))
     if action == "create":
         if kind == "pr":
-            item = forge.create_pr(repo, args.title, args.head, base=args.base, body=args.body)
+            head_repo, colon, branch = args.head.partition(":")
+            if colon and "/" not in repo:  # fork:branch
+                item = forge.create_fork_pr(repo, args.title, head_repo, branch, base=args.base,
+                                            body=args.body)
+            else:
+                item = forge.create_pr(repo, args.title, args.head, base=args.base, body=args.body)
         else:
             item = forge.create_issue(repo, args.title, body=args.body, labels=args.label)
         return emit(args, item, lambda i: print(f"Opened #{i['number']}"))
@@ -433,10 +473,21 @@ def build_parser():
     add(project, "move", cmd_project, "move a card", repo_name, board, card, column)
     add(project, "remove", cmd_project, "remove a card", repo_name, board, card)
     add(project, "delete", cmd_project, "delete a board", repo_name, board)
+
+    wiki = commands.add_parser("wiki", help="wiki pages").add_subparsers(dest="action", required=True)
+    page = arg("page")
+    add(wiki, "list", cmd_wiki, "list pages", repo_name)
+    add(wiki, "show", cmd_wiki, "print a page", repo_name, page)
+    add(wiki, "history", cmd_wiki, "who changed a page", repo_name, page)
+    add(wiki, "save", cmd_wiki, "write a page from --body, --file or standard input",
+        repo_name, page, arg("--body"), arg("--file"))
+    add(wiki, "delete", cmd_wiki, "delete a page", repo_name, page)
     add(repo, "list", cmd_repo, "list repositories",
         arg("--github", action="store_true", help="your GitHub repositories"))
     add(repo, "view", cmd_repo, "show one repository", arg("name"))
     add(repo, "clone", cmd_repo, "clone a repository", arg("name"), arg("directory", nargs="?"))
+    add(repo, "fork", cmd_repo, "copy a hosted repository under a new name",
+        arg("name"), arg("new_name"), arg("--owner", help="user or organisation that owns the copy"))
 
     add(commands, "browse", cmd_browse, "list a directory or print a file",
         arg("repo"), arg("path", nargs="?", default=""), arg("--ref"))

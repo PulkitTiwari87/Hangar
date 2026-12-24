@@ -178,6 +178,8 @@ class GitHubForge:
         if kind == "issue" and "pull_request" in data:
             raise HangarError(f"#{number} is a pull request", 404)
         item = _item(data, kind)
+        if kind == "pr":
+            item["head_sha"] = data["head"].get("sha")
         page = {"per_page": 100}
         comments = [_comment(c) for c in
                     self._call(f"{path}/issues/{number}/comments", query=page)]
@@ -226,8 +228,8 @@ class GitHubForge:
         self._call(f"{self._repo(repo)}/issues/{int(number)}", "PATCH", {"state": state})
         return self.get_item(repo, kind, number)
 
-    def merge_pr(self, repo, number):
-        self._call(f"{self._repo(repo)}/pulls/{int(number)}/merge", "PUT", {})
+    def merge_pr(self, repo, number, sha=None):
+        self._call(f"{self._repo(repo)}/pulls/{int(number)}/merge", "PUT", {"sha": sha} if sha else {})
         return self.get_item(repo, "pr", number)
 
     # GitHub Actions

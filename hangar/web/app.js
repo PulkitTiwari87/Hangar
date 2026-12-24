@@ -111,8 +111,11 @@ const diffView = (files) => files.length
   : h("div", { class: "panel" }, empty("No changes."));
 
 // A small Markdown reader that builds DOM nodes; nothing is parsed as HTML.
-function inline(text) {
-  return text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]*\]\([^)\s]+\))/).map((part) => {
+// `wiki` turns a page name into an address; without it, [[Name]] stays as text.
+function inline(text, wiki) {
+  return text.split(/(`[^`]+`|\*\*[^*]+\*\*|\[\[[^\]]+\]\]|\[[^\]]*\]\([^)\s]+\))/).map((part) => {
+    const page = wiki && /^\[\[([^\]]+)\]\]$/.exec(part);
+    if (page) return h("a", { href: wiki(page[1].trim()) }, page[1]);
     if (/^`.+`$/.test(part)) return h("code", null, part.slice(1, -1));
     if (/^\*\*.+\*\*$/.test(part)) return h("strong", null, part.slice(2, -2));
     const found = /^\[([^\]]*)\]\(([^)\s]+)\)$/.exec(part);
@@ -122,7 +125,7 @@ function inline(text) {
   });
 }
 
-function markdown(source) {
+function markdown(source, wiki) {
   const lines = source.split("\n"), nodes = [];
   const item = /^\s*([-*]|\d+\.)\s+/, block = /^(```|#{1,6}\s|>|\s*([-*]|\d+\.)\s)/;
   for (let i = 0; i < lines.length; i++) {
@@ -133,18 +136,18 @@ function markdown(source) {
       while (++i < lines.length && !lines[i].startsWith("```")) code.push(lines[i]);
       nodes.push(h("pre", null, code.join("\n")));
     } else if (heading) {
-      nodes.push(h("h" + Math.min(heading[1].length + 1, 6), null, inline(heading[2])));
+      nodes.push(h("h" + Math.min(heading[1].length + 1, 6), null, inline(heading[2], wiki)));
     } else if (item.test(line)) {
       const list = h(/^\s*\d/.test(line) ? "ol" : "ul", null);
-      for (; i < lines.length && item.test(lines[i]); i++) list.append(h("li", null, inline(lines[i].replace(item, ""))));
+      for (; i < lines.length && item.test(lines[i]); i++) list.append(h("li", null, inline(lines[i].replace(item, ""), wiki)));
       i--;
       nodes.push(list);
     } else if (line.startsWith(">")) {
-      nodes.push(h("blockquote", null, inline(line.replace(/^>\s?/, ""))));
+      nodes.push(h("blockquote", null, inline(line.replace(/^>\s?/, ""), wiki)));
     } else if (line.trim()) {
       const paragraph = [line];
       while (i + 1 < lines.length && lines[i + 1].trim() && !block.test(lines[i + 1])) paragraph.push(lines[++i]);
-      nodes.push(h("p", null, inline(paragraph.join(" "))));
+      nodes.push(h("p", null, inline(paragraph.join(" "), wiki)));
     }
   }
   return nodes;
@@ -203,6 +206,23 @@ async function reposView() {
   ];
 }
 
+// Hosted repositories: where this one came from, and a button to copy it.
+function forkBar(repo, branch, parent) {
+  const create = form([["name", `Name of your copy (${repo}-${me.name} if empty)`], ["owner", "Owner: an organisation you own (yourself if empty)"]], "Fork", async (v) => {
+    const copy = await api("fork", { repo, ...(v.name && { name: v.name }), ...(v.owner && { owner: v.owner }) }, true);
+    location.hash = link("code", { repo: copy.name });
+  });
+  create.hidden = true;
+  return [
+    h("div", { class: "bar" },
+      parent ? [h("span", { class: "muted" }, "Forked from"), h("a", { class: "mono", href: link("code", { repo: parent }) }, parent),
+        h("a", { href: link("list", { repo: parent, kind: "pr", head: `${repo}:${branch}` }) }, "Open a pull request to it")] : null,
+      h("a", { class: "push", href: link("forks", { repo }) }, "Forks"),
+      h("button", { type: "button", onclick: () => { create.hidden = !create.hidden; } }, "Fork")),
+    create,
+  ];
+}
+
 async function codeView({ repo, ref, path = "" }) {
   const info = await api("repo", { repo });
   const branch = ref || info.default_branch;
@@ -258,7 +278,8 @@ async function codeView({ repo, ref, path = "" }) {
   }
   // The stack is extra information: the page still works if it cannot be read.
   const stack = path ? null : await api("stack", { repo, ref: branch }).catch(() => null);
-  return [bar, listing, stackPanel(stack), extra];
+  const fork = path || repo.includes("/") ? null : forkBar(repo, branch, info.parent);
+  return [fork, bar, listing, stackPanel(stack), extra];
 }
 
 async function searchView({ repo, ref, query = "" }) {
@@ -361,20 +382,26 @@ async function commitView({ repo, sha }) {
   return [h("h1", null, c.subject), h("p", { class: "muted mono" }, `${c.sha}  ${c.author}  ${ago(c.date)}`), diffView(parseDiff(c.diff))];
 }
 
-async function listView({ repo, kind, state = "open" }) {
+async function listView({ repo, kind, state = "open", head }) {
   const items = await api("items", { repo, kind, state });
   const noun = kind === "pr" ? "pull request" : "issue";
   const fields = kind === "pr"
-    ? [["title", "Title"], ["head", "Branch to merge"], ["base", "Into (default branch if empty)"], ["body", "Description", true]]
+    ? [["title", "Title"], ["head", "Branch to merge (fork:branch for a fork)"], ["base", "Into (default branch if empty)"], ["body", "Description", true]]
     : [["title", "Title"], ["labels", "Labels, comma separated"], ["body", "Description", true]];
   const creator = form(fields, "Open " + noun, async (values) => {
     const params = { repo, ...values };
     if (!params.base) delete params.base;
     if (kind === "issue") params.labels = params.labels.split(",").map((l) => l.trim()).filter(Boolean);
-    const item = await api(kind === "pr" ? "create_pr" : "create_issue", params, true);
+    let method = kind === "pr" ? "create_pr" : "create_issue";
+    if (kind === "pr" && !repo.includes("/") && params.head.includes(":")) {
+      method = "create_fork_pr";
+      [params.head_repo, params.head] = params.head.split(":");
+    }
+    const item = await api(method, params, true);
     location.hash = link("item", { repo, kind, number: item.number });
   });
-  creator.hidden = true;
+  creator.hidden = !head; // arriving from a fork: the form is open and filled in
+  if (head) creator.elements.head.value = head;
   const states = ["open", "closed", ...(kind === "pr" ? ["merged"] : []), "all"];
   return [
     h("div", { class: "bar" },
@@ -407,7 +434,8 @@ async function itemView({ repo, kind, number }) {
   const actions = [];
   if (kind === "pr" && item.state === "open") {
     actions.push(
-      button("Merge", async () => { await api("merge_pr", { repo, number: item.number }, true); await render(); }, "primary"),
+      // head_sha: merge only what is on this page, not what was pushed since it loaded.
+      button("Merge", async () => { await api("merge_pr", { repo, number: item.number, ...(item.head_sha && { sha: item.head_sha }) }, true); await render(); }, "primary"),
       h("div", { class: "pair" }, button("Approve", () => comment("approve")), button("Request changes", () => comment("request_changes"))));
   }
   if (item.state !== "merged") {
@@ -417,6 +445,11 @@ async function itemView({ repo, kind, number }) {
   }
 
   const side = [actions.length ? h("div", { class: "panel form" }, actions) : null];
+  if (item.from_fork && item.state === "open") {
+    side.push(h("div", { class: "panel form" }, h("h2", null, "From a fork"),
+      h("div", { class: "muted" }, "Its owner can push more until you merge."),
+      item.merge_runs_actions ? h("div", null, "Actions are on: merging runs this branch's workflows on the server. Read the diff first, including .github/workflows.") : null));
+  }
   if (item.checks && item.checks.length) {
     side.push(h("div", { class: "panel form" }, h("h2", null, "Checks"), item.checks.map((c) =>
       h("div", { class: "bar" }, badge(c.status), h("a", { href: link("run", { repo, id: c.id }) }, c.workflow),
@@ -437,7 +470,7 @@ async function itemView({ repo, kind, number }) {
   return [
     h("div", { class: "bar" }, h("h1", null, item.title), h("span", { class: "muted mono number" }, "#" + item.number)),
     h("div", { class: "bar status" }, badge(item.state),
-      item.head ? [chip(item.head), h("span", { class: "muted" }, "into"), chip(item.base)] : null,
+      item.head ? [chip(item.from_fork ? `${item.head_repo || "removed fork"}:${item.head}` : item.head), h("span", { class: "muted" }, "into"), chip(item.base)] : null,
       files.length ? [h("span", { class: "muted" }, "· " + plural(files.length, "file") + " changed"), counts(total("added"), total("removed"))] : null),
     h("div", { class: "split" },
       h("div", null,
@@ -581,6 +614,55 @@ async function orgView({ name }) {
   ];
 }
 
+async function forksView({ repo }) {
+  const forks = await api("forks", { repo });
+  return [h("h1", null, "Forks"), rows(forks.map((f) => h("div", { class: "row" },
+    h("a", { class: "grow mono", href: link("code", { repo: f.name }) }, f.name),
+    h("span", { class: "muted" }, f.owner || "no owner"),
+    h("span", { class: "muted mono" }, ago(f.updated)))), "No forks that you can see.")];
+}
+
+const newPageForm = (repo) => form([["page", "New page name, for example Home"]], "New page", async (v) => {
+  location.hash = link("wikiedit", { repo, page: v.page.trim() });
+});
+
+async function wikiView({ repo, page, revision }) {
+  const pages = await api("pages", { repo });
+  const name = page || (pages.find((p) => p.page.toLowerCase() === "home") || pages[0] || {}).page;
+  const index = rows(pages.map((p) => h("div", { class: "row" },
+    h("a", { class: "grow", href: link("wiki", { repo, page: p.page }) }, p.page))), "No pages yet.");
+  if (!name) return [h("h1", null, "Wiki"), newPageForm(repo), index];
+  const doc = await api("page", { repo, page: name, ...(revision && { revision }) });
+  return [
+    h("div", { class: "bar" }, h("h1", null, doc.page),
+      revision ? h("span", { class: "muted mono" }, "as of " + revision.slice(0, 10)) : null,
+      h("a", { class: "push", href: link("wikiedit", { repo, page: doc.page }) }, "Edit"),
+      button("Delete", async () => { await api("delete_page", { repo, page: doc.page }, true); location.hash = link("wiki", { repo }); await render(); }, "danger")),
+    h("div", { class: "split" },
+      h("div", null, h("div", { class: "panel" }, h("div", { class: "readme" },
+        markdown(doc.body, (other) => link("wiki", { repo, page: other }))))),
+      h("aside", { class: "side" }, index, newPageForm(repo),
+        panel(h("strong", null, "History"), h("div", null, doc.history.map((c) => h("div", { class: "row" },
+          h("a", { class: "grow", href: link("wiki", { repo, page: doc.page, revision: c.sha }) }, ago(c.date)),
+          h("span", { class: "muted" }, c.author))))))),
+  ];
+}
+
+async function wikiEditView({ repo, page }) {
+  let doc = null;
+  try { doc = await api("page", { repo, page }); } catch (error) { if (!error.message.startsWith("no such page")) throw error; }
+  const text = h("textarea", { class: "page", "aria-label": "Page text" }, doc ? doc.body : "");
+  return [
+    h("h1", null, doc ? `Edit ${doc.page}` : `New page: ${page}`), text,
+    h("div", { class: "bar" }, button("Save", async () => {
+      // base: the version this edit started from, so that another person's save is not lost.
+      const saved = await api("save_page", { repo, page, body: text.value, base: doc ? doc.blob : "" }, true);
+      location.hash = link("wiki", { repo, page: saved.page });
+    }, "primary"), h("a", { href: link("wiki", { repo }) }, "Cancel")),
+    h("p", { class: "muted" }, "Markdown. Link to another page with [[Page name]]."),
+  ];
+}
+
 function drawAccount() {
   $("open").hidden = !me || !me.admin; // GitHub is reached with the owner's token: administrators only
   $("account").replaceChildren(...(me ? [
@@ -594,10 +676,11 @@ function drawAccount() {
 const VIEWS = {
   tokens: tokensView, orgs: orgsView, org: orgView,
   projects: projectsView, board: boardView, settings: settingsView,
+  forks: forksView, wiki: wikiView, wikiedit: wikiEditView,
   repos: reposView, code: codeView, commits: commitsView, commit: commitView, list: listView, item: itemView,
   search: searchView, branches: branchesView, compare: compareView, runs: runsView, run: runView, releases: releasesView,
 };
-const TAB_OF = { commit: "commits", search: "code", compare: "branches", run: "runs", board: "projects" };
+const TAB_OF = { commit: "commits", search: "code", compare: "branches", run: "runs", board: "projects", forks: "code", wikiedit: "wiki" };
 
 function drawTabs(view, params) {
   const { repo, kind } = params;
@@ -615,6 +698,7 @@ function drawTabs(view, params) {
     ["releases", "Releases", link("releases", { repo })],
     // Hosted repositories only; the server decides who may open them.
     ...(repo.includes("/") ? [] : [
+      ["wiki", "Wiki", link("wiki", { repo })],
       ["projects", "Projects", link("projects", { repo })],
       ["settings", "Settings", link("settings", { repo })],
     ]),
