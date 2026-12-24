@@ -327,7 +327,7 @@ async function runsView({ repo }) {
     top.push(h("div", { class: "bar" }, button("Run workflows now", () => start(), "primary push")));
   } else {
     top.push(panel(h("strong", null, "Actions are off"), h("div", { class: "form" },
-      h("div", null, "Workflows run commands on this computer, so you turn them on from a terminal:"),
+      h("div", null, "Workflows run in Docker containers on the server. You turn them on from a terminal there:"),
       h("pre", null, `hangar actions enable ${repo}`))));
   }
   return [top, rows(runs.map((r) => h("div", { class: "row" },
@@ -448,7 +448,7 @@ async function itemView({ repo, kind, number }) {
   if (item.from_fork && item.state === "open") {
     side.push(h("div", { class: "panel form" }, h("h2", null, "From a fork"),
       h("div", { class: "muted" }, "Its owner can push more until you merge."),
-      item.merge_runs_actions ? h("div", null, "Actions are on: merging runs this branch's workflows on the server. Read the diff first, including .github/workflows.") : null));
+      item.merge_runs_actions ? h("div", null, "Actions are on: merging runs this branch's workflows in a container on the server. Read the diff first, including .github/workflows.") : null));
   }
   if (item.checks && item.checks.length) {
     side.push(h("div", { class: "panel form" }, h("h2", null, "Checks"), item.checks.map((c) =>

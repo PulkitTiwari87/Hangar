@@ -18,4 +18,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install pyyaml
+      # Where Linux containers run, the container tests must run too, not be skipped.
+      - if: runner.os == 'Linux'
+        run: |
+          docker pull python:3.12-slim
+          echo "HANGAR_REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
       - run: python -m unittest discover -s tests

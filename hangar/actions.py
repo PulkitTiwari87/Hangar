@@ -1,17 +1,23 @@
-"""Run .github/workflows/*.yml for hosted repositories.
+"""Run .github/workflows/*.yml for hosted repositories, each job in its own Docker container.
 
-This runs commands from the repository on this machine. It is not a sandbox, so it is
-off until the owner enables it per repository from the CLI.
+A container has no network, none of this machine's files or environment, and limits on memory,
+processor and processes; it is removed when the job ends. Nothing ever runs on the host: if
+Docker is not there, the run fails. Actions are off until the owner enables them per repository
+from the CLI.
 """
 
 import contextlib
 import fnmatch
+import io
 import os
+import posixpath
 import re
+import secrets
 import shutil
-import signal
 import subprocess
+import tarfile
 import tempfile
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -20,16 +26,17 @@ from . import gitio
 from .gitio import HangarError
 
 MARKER = "hangar-actions-enabled"
-JOB_TIMEOUT = 30 * 60
+JOB_TIMEOUT = 30 * 60  # seconds, and the most a workflow may ask for
 LOG_LIMIT = 200_000
 OUTPUT_LIMIT = 5_000_000
-_ENV_KEPT = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "LANG", "LC_ALL",
-             "PROGRAMFILES", "PROGRAMDATA")
+IMAGE = "python:3.12-slim"  # the server owner may choose another with HANGAR_ACTIONS_IMAGE
+WORKSPACE_LIMIT = 1024 ** 3  # bytes: the size of /workspace and of /tmp
+DOCKER_TIMEOUT = 120  # seconds for any docker command other than a step
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class Unsupported(Exception):
-    pass
+    """Why a run cannot go ahead; the text goes into its log."""
 
 
 def enabled(git_dir):
@@ -56,13 +63,38 @@ def _load(text):
         import yaml
     except ImportError:
         raise Unsupported("Actions need PyYAML: pip install pyyaml") from None
+    class Loader(yaml.SafeLoader):
+        def compose_node(self, parent, index):
+            # Refused before anything is built: merge keys copy what an alias points at, so a
+            # few nested lines can take all the memory.
+            if self.check_event(yaml.AliasEvent):
+                raise Unsupported("YAML aliases are not supported")
+            return super().compose_node(parent, index)
+
     try:
-        data = yaml.safe_load(text)
-    except yaml.YAMLError as error:
-        raise Unsupported(f"invalid YAML: {error}") from None
+        data = yaml.load(text, Loader=Loader)  # a SafeLoader
+    except Unsupported:
+        raise
+    except Exception as error:  # odd tags and numbers make PyYAML raise more than YAMLError
+        raise Unsupported(f"invalid YAML: {str(error)[:500] or type(error).__name__}") from None
     if not isinstance(data, dict):
         raise Unsupported("the workflow is not a mapping")
     return data
+
+
+def _plain(value, what):
+    """A single value as text.
+
+    Lists and mappings are refused: through YAML aliases a few lines can stand for gigabytes.
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, (str, int, float)):
+        raise Unsupported(f"`{what}` must be a single value")
+    try:
+        return str(value).lower() if isinstance(value, bool) else str(value)
+    except ValueError:  # a number too long to write out
+        raise Unsupported(f"`{what}` is too large a number") from None
 
 
 def _triggers(data):
@@ -70,7 +102,7 @@ def _triggers(data):
     if isinstance(on, str):
         return {on: None}
     if isinstance(on, list):
-        return {name: None for name in on}
+        return {_plain(name, "on"): None for name in on}
     if isinstance(on, dict):
         return on
     raise Unsupported("`on` is missing")
@@ -79,13 +111,17 @@ def _triggers(data):
 def _matches(filters, event, branch, tag):
     if not filters:
         return True
+    if not isinstance(filters, dict):
+        raise Unsupported("the filters of a trigger must be a mapping")
     allowed = {"branches", "branches-ignore"} | ({"tags"} if event == "push" else set())
     unknown = set(filters) - allowed
     if unknown:
         raise Unsupported("unsupported filter: " + ", ".join(sorted(map(str, unknown))))
 
     def any_match(name, patterns):
-        return any(fnmatch.fnmatchcase(name, str(p)) for p in patterns or [])
+        if not isinstance(patterns or [], list):
+            raise Unsupported("branch and tag filters must be lists")
+        return any(fnmatch.fnmatchcase(name, _plain(p, "filter")) for p in patterns or [])
 
     if tag:
         return any_match(tag, filters.get("tags"))
@@ -111,16 +147,29 @@ def _env(values, what):
         return {}
     if not isinstance(values, dict):
         raise Unsupported(f"`{what}` must be a mapping")
+    result = {}
     for key, value in values.items():
-        if not _ENV_NAME.fullmatch(str(key)) or "${{" in str(value):
+        text = _plain(value, what)
+        if not _ENV_NAME.fullmatch(str(key)) or "${{" in text:
             raise Unsupported(f"unsupported value in `{what}`: {key} (expressions are not supported)")
-    return {str(k): str(v).lower() if isinstance(v, bool) else str(v) for k, v in values.items()}
+        result[str(key)] = text
+    return result
 
 
 def _only(mapping, allowed, what):
     unknown = [str(k) for k in mapping if k not in allowed]
     if unknown:
         raise Unsupported(f"unsupported {what} key: {', '.join(unknown)}")
+
+
+def _timeout(minutes):
+    if minutes is None:
+        return JOB_TIMEOUT
+    # The comparison is written this way round so that .nan is refused too.
+    if (isinstance(minutes, bool) or not isinstance(minutes, (int, float))
+            or not 0 < minutes <= JOB_TIMEOUT / 60):
+        raise Unsupported(f"timeout-minutes must be above 0 and at most {JOB_TIMEOUT // 60}")
+    return minutes * 60
 
 
 def plan(data):
@@ -140,33 +189,36 @@ def plan(data):
         job_steps = job.get("steps")
         if not isinstance(job_steps, list) or not job_steps:
             raise Unsupported(f"job {name} has no steps")
-        steps = []
+        steps = []  # (title, script or None, env, working directory or the action used)
         for step in job_steps:
             if not isinstance(step, dict):
                 raise Unsupported(f"a step in {name} is not a mapping")
             _only(step, {"name", "id", "run", "uses", "with", "env", "shell",
                          "working-directory"}, "step")
+            title = _plain(step.get("name"), "name")
             if "run" in step:
                 if step.get("shell", "bash") not in ("bash", "sh"):
-                    raise Unsupported(f"unsupported shell: {step['shell']}")
-                script = str(step["run"])
-                if "${{" in script or "${{" in str(step.get("working-directory", "")):
+                    raise Unsupported("unsupported shell: only bash and sh")
+                script = _plain(step["run"], "run")
+                directory = _plain(step.get("working-directory", "."), "working-directory")
+                if "${{" in script or "${{" in directory:
                     raise Unsupported("${{ }} expressions are not supported")
-                steps.append((step.get("name") or script.strip().split("\n")[0][:60], script,
-                              _env(step.get("env"), "env"), str(step.get("working-directory", "."))))
+                steps.append((title or script.strip().split("\n")[0][:60], script,
+                              _env(step.get("env"), "env"), directory))
             else:
-                uses = str(step.get("uses", ""))
+                uses = _plain(step.get("uses"), "uses")
                 action = uses.split("@")[0]
                 if action != "actions/checkout" and not action.startswith("actions/setup-"):
                     raise Unsupported(f"unsupported step, uses: {uses or '(nothing)'}")
                 if action == "actions/checkout" and step.get("with"):
                     raise Unsupported("actions/checkout options are not supported")
-                steps.append((step.get("name") or uses, None, {}, "."))
+                steps.append((title or uses, None, {}, action))
         needs = job.get("needs") or []
-        minutes = job.get("timeout-minutes")
-        planned[name] = {"needs": [needs] if isinstance(needs, str) else list(needs),
-                         "env": {**shared, **_env(job.get("env"), "env")}, "steps": steps,
-                         "timeout": float(minutes) * 60 if minutes else JOB_TIMEOUT}
+        needs = [needs] if isinstance(needs, str) else needs
+        if not isinstance(needs, list) or not all(isinstance(n, str) for n in needs):
+            raise Unsupported("`needs` must name jobs")
+        planned[name] = {"needs": needs, "env": {**shared, **_env(job.get("env"), "env")},
+                         "steps": steps, "timeout": _timeout(job.get("timeout-minutes"))}
     ordered, seen = [], set()
     while len(ordered) < len(planned):
         ready = [n for n, j in planned.items() if n not in seen and set(j["needs"]) <= seen]
@@ -204,20 +256,23 @@ def enqueue(forge, repo, ref, sha, event, base=None):
     tag = ref.removeprefix("refs/tags/") if ref.startswith("refs/tags/") else None
     ids = []
     for name, text in workflow_files(directory, sha):
+        status, log = "queued", ""
         try:
-            data = _load(text)
-            triggers = _triggers(data)
-            if event in triggers and _matches(triggers[event], event, branch, tag):
-                ids.append(_insert(forge, repo, name, event, ref, sha))
+            triggers = _triggers(_load(text))
+            if event not in triggers or not _matches(triggers[event], event, branch, tag):
+                continue
         except Unsupported as error:
-            ids.append(_insert(forge, repo, name, event, ref, sha, "failure", str(error)))
+            status, log = "failure", str(error)
+        except Exception as error:  # whatever the file holds, a push or merge must still finish
+            status, log = "failure", f"could not read this workflow: {type(error).__name__}"
+        ids.append(_insert(forge, repo, name, event, ref, sha, status, log))
     return ids
 
 
 def _dispatchable(text):
     try:
         return "workflow_dispatch" in _triggers(_load(text))
-    except Unsupported:
+    except Exception:
         return True  # run it, so that the problem shows up
 
 
@@ -235,73 +290,134 @@ def queue_manual(forge, repo, ref, sha, workflow=None):
     return [_insert(forge, repo, n, "workflow_dispatch", ref, sha) for n in names]
 
 
+# Docker
+
+def image():
+    return os.environ.get("HANGAR_ACTIONS_IMAGE") or IMAGE
+
+
+def _program():
+    program = shutil.which("docker")
+    # A relative answer means "in the current folder", which may be someone's checkout.
+    if not program or not os.path.isabs(program):
+        raise Unsupported("Actions need Docker, which was not found. Install Docker Desktop "
+                          "and start it.")
+    return program
+
+
+def _docker(*args, input=None):
+    """Run one docker command, raising Unsupported with docker's own words if it fails."""
+    try:
+        proc = subprocess.run([_program(), *args], input=input, capture_output=True,
+                              timeout=DOCKER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Unsupported("Docker did not answer. Restart it, then run this again.") from None
+    if proc.returncode:
+        lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise Unsupported(lines[-1] if lines else "docker failed")
+    return proc.stdout
+
+
+def sandbox_problem():
+    """Why jobs cannot run on this machine, or None."""
+    try:
+        _docker("image", "inspect", "--format", "{{.Id}}", image())
+    except Unsupported as error:
+        if "no such image" in str(error).lower():
+            return f"Actions need the job image. Download it once with: docker pull {image()}"
+        return f"Actions need Docker to be running. {error}"
+    return None
+
+
+def _start_container(name, home, seconds):
+    """A container that waits for work, and ends by itself after `seconds` if Hangar dies."""
+    processors = "2" if (os.cpu_count() or 1) > 1 else "1"
+    _docker("run", "-d", "--rm", "--init", "--pull=never", "--name", name,
+            "--label", f"hangar.home={home}",
+            "--network", "none", "--user", "1000:1000", "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges", "--read-only",
+            "--memory", "2g", "--memory-swap", "2g", "--cpus", processors, "--pids-limit", "512",
+            "--tmpfs", f"/workspace:exec,mode=1777,size={WORKSPACE_LIMIT}",
+            "--tmpfs", f"/tmp:exec,mode=1777,size={WORKSPACE_LIMIT}",
+            "--log-driver", "none", "--entrypoint", "sleep", image(), str(int(seconds)))
+
+
+def _send_files(name, git_dir, sha):
+    """Unpack the commit's files into the container, straight from the repository.
+
+    Nothing is checked out on this machine, so no setting here (line endings, filters,
+    export-ignore) changes what the job sees: it gets the committed bytes. The .git folder and
+    submodules are not included.
+    """
+    entries = []
+    listing = gitio.run(git_dir, "ls-tree", "-r", "-l", "-z", "--full-tree", sha)[1]
+    for record in listing.split(b"\0"):
+        if record:
+            meta, path = record.split(b"\t", 1)
+            mode, kind, blob, size = meta.split()
+            if kind == b"blob":
+                entries.append((mode, blob, int(size), path.decode("utf-8", "surrogateescape")))
+    if sum(entry[2] for entry in entries) > WORKSPACE_LIMIT:
+        raise Unsupported("the repository is larger than the job's workspace")
+    command = [_program(), "exec", "-i", name, "tar", "-xf", "-", "-C", "/workspace"]
+    with tempfile.TemporaryFile() as errors:
+        reader = subprocess.Popen(["git", "--git-dir", str(git_dir), "cat-file", "--batch"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        unpack = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=errors, stderr=errors)
+        stuck = threading.Timer(DOCKER_TIMEOUT, unpack.kill)  # or writing could block for ever
+        stuck.start()
+        try:
+            with tarfile.open(fileobj=unpack.stdin, mode="w|") as archive:
+                for mode, blob, size, path in entries:
+                    reader.stdin.write(blob + b"\n")
+                    reader.stdin.flush()
+                    reader.stdout.readline()  # "<id> blob <size>"
+                    data = reader.stdout.read(size + 1)[:-1]  # the content and a newline
+                    info = tarfile.TarInfo(path)
+                    info.mtime = int(time.time())
+                    if mode == b"120000":
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = data.decode("utf-8", "surrogateescape")
+                        archive.addfile(info)
+                    else:
+                        info.size = size
+                        info.mode = 0o755 if mode == b"100755" else 0o644
+                        archive.addfile(info, io.BytesIO(data))
+            unpack.stdin.close()
+            failed = unpack.wait() != 0
+        except OSError:  # the other end went away
+            failed = True
+        finally:
+            stuck.cancel()
+            for proc in (reader, unpack):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe:
+                        with contextlib.suppress(OSError):
+                            pipe.close()
+        if failed:
+            errors.seek(0)
+            said = errors.read().decode("utf-8", "replace").strip()[-500:]
+            raise Unsupported(f"could not copy the files into the container. {said}")
+
+
 # Running
 
-def bash_path():
-    """Git's own bash on Windows: `bash` on PATH there may be WSL."""
-    if os.name == "nt":
-        out = subprocess.run(["git", "--exec-path"], capture_output=True, text=True).stdout.strip()
-        candidate = Path(out).parents[2] / "bin" / "bash.exe"
-        if candidate.exists():
-            return str(candidate)
-    found = shutil.which("bash")
-    if not found:
-        raise Unsupported("bash was not found")
-    return found
-
-
-_SUSPENDED = 0x00000004  # CREATE_SUSPENDED
-
-
-def _contain(proc):
-    """Return a function that kills the step and everything it started.
-
-    On Windows the process was started suspended: it joins a job object before it can
-    create a child. (`taskkill /T` misses the children of Git's bash.)
-    """
-    if os.name != "nt":
-        def kill_group():
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-        return kill_group
-
-    import ctypes
-    from ctypes import wintypes
-    kernel32 = ctypes.WinDLL("kernel32")
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    ntdll = ctypes.WinDLL("ntdll")
-    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-
-    handle = int(proc._handle)
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job or not kernel32.AssignProcessToJobObject(job, handle):
-        proc.kill()
-        raise Unsupported("Windows would not let Hangar contain the step")
-    ntdll.NtResumeProcess(handle)
-
-    def kill_job():
-        kernel32.TerminateJobObject(job, 1)
-        kernel32.CloseHandle(job)
-    return kill_job
-
-
-def _run_step(script, cwd, env, deadline, scratch):
+def _run_step(name, script, directory, env, deadline, scratch):
     """Returns (ok, output)."""
-    source = scratch / "step.sh"
-    source.write_bytes(script.replace("\r\n", "\n").encode())
+    _docker("exec", "-i", name, "sh", "-c", "cat > /tmp/hangar-step.sh",
+            input=script.replace("\r\n", "\n").encode())
+    command = [_program(), "exec", "-w", directory]
+    for key, value in env.items():
+        command += ["-e", f"{key}={value}"]  # always with =, or docker copies it from this machine
+    command += [name, "bash", "--noprofile", "--norc", "-eo", "pipefail", "/tmp/hangar-step.sh"]
     output = scratch / "step.log"
     problem = None
     with open(output, "wb") as sink:
-        proc = subprocess.Popen(
-            [bash_path(), "--noprofile", "--norc", "-eo", "pipefail", source.as_posix()],
-            cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
-            start_new_session=os.name != "nt",
-            creationflags=_SUSPENDED if os.name == "nt" else 0)
-        kill = _contain(proc)
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=sink,
+                                stderr=subprocess.STDOUT)
         try:
             while proc.poll() is None and not problem:
                 if time.monotonic() > deadline:
@@ -311,7 +427,10 @@ def _run_step(script, cwd, env, deadline, scratch):
                 else:
                     time.sleep(0.05)
         finally:
-            kill()  # also ends anything a finished step left in the background
+            if proc.poll() is None:
+                proc.kill()  # first, so that a flood stops filling this disk at once
+                with contextlib.suppress(Unsupported):  # the step itself runs on until this
+                    _docker("kill", name)
             proc.wait()
     with open(output, "rb") as source_log:
         source_log.seek(max(0, output.stat().st_size - LOG_LIMIT))
@@ -323,42 +442,43 @@ def _run_step(script, cwd, env, deadline, scratch):
     return True, text
 
 
-def _run_job(git_dir, run, name, job, timeout, log):
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-        scratch = Path(temp)
-        work, home = scratch / "work", scratch / "home"
-        home.mkdir()
-        subprocess.run(["git", "clone", "--quiet", "--no-checkout", str(git_dir), str(work)],
-                       check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(work), "checkout", "--quiet", run["sha"]],
-                       check=True, capture_output=True)
-        env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_KEPT}
-        env.update({
-            "HOME": str(home), "USERPROFILE": str(home), "APPDATA": str(home),
-            "LOCALAPPDATA": str(home), "TEMP": temp, "TMP": temp, "TMPDIR": temp,
-            "CI": "true", "HANGAR": "true", "GITHUB_ACTIONS": "true",
+def _run_job(home, git_dir, run, name, job, timeout, log):
+    container = f"hangar-job-{run['id']}-{secrets.token_hex(4)}"
+    log.append(f"== job {name} (in a {image()} container, without network)\n")
+    try:  # starting is inside: docker can time out after the container is already there
+        _start_container(container, home, job["timeout"] + 2 * DOCKER_TIMEOUT)
+        _send_files(container, git_dir, run["sha"])
+        env = {
+            "HOME": "/tmp", "CI": "true", "HANGAR": "true", "GITHUB_ACTIONS": "true",
             "GITHUB_EVENT_NAME": run["event"], "GITHUB_SHA": run["sha"], "GITHUB_REF": run["ref"],
             "GITHUB_REF_NAME": run["ref"].split("/", 2)[-1], "GITHUB_REPOSITORY": run["repo"],
-            "GITHUB_WORKSPACE": str(work)})
+            "GITHUB_WORKSPACE": "/workspace"}
         deadline = time.monotonic() + min(timeout or job["timeout"], job["timeout"])
-        log.append(f"== job {name} (runs on this machine)\n")
-        for title, script, step_env, directory in job["steps"]:
-            log.append(f"-- {title}\n")
-            if script is None:
-                log.append("already checked out\n" if "checkout" in title
-                           else "using the installed version\n")
-                continue
-            cwd = (work / directory).resolve()
-            if not cwd.is_relative_to(work.resolve()) or not cwd.is_dir():
-                log.append(f"invalid working-directory: {directory}\n")
-                return False
-            log.append("".join(f"$ {line}\n" for line in script.strip().split("\n")))
-            ok, output = _run_step(script, cwd, {**env, **job["env"], **step_env},
-                                   deadline, scratch)
-            log.append(output)
-            if not ok:
-                return False
-    return True
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            for title, script, step_env, directory in job["steps"]:
+                log.append(f"-- {title}\n")
+                if script is None:
+                    log.append("the files are already there\n" if directory == "actions/checkout"
+                               else "using what the image has\n")
+                    continue
+                workdir = posixpath.normpath(posixpath.join("/workspace", directory))
+                try:
+                    if not f"{workdir}/".startswith("/workspace/"):
+                        raise Unsupported("outside the workspace")
+                    _docker("exec", container, "test", "-d", workdir)
+                except Unsupported:
+                    log.append(f"invalid working-directory: {directory}\n")
+                    return False
+                log.append("".join(f"$ {line}\n" for line in script.strip().split("\n")))
+                ok, output = _run_step(container, script, workdir,
+                                       {**env, **job["env"], **step_env}, deadline, Path(temp))
+                log.append(output)
+                if not ok:
+                    return False
+        return True
+    finally:
+        with contextlib.suppress(Unsupported):  # already gone after a time-out
+            _docker("kill", container)  # --rm then removes it, with anything left running
 
 
 def execute(forge, run_id, timeout=None):
@@ -375,12 +495,15 @@ def execute(forge, run_id, timeout=None):
         require_enabled(directory, run["repo"])
         texts = dict(workflow_files(directory, run["sha"]))
         jobs = plan(_load(texts[run["workflow"]]))
+        problem = sandbox_problem()
+        if problem:
+            raise Unsupported(problem)
         failed = set()
         for name, job in jobs:
             if failed & set(job["needs"]):
                 log.append(f"== job {name} skipped: a job it needs failed\n")
                 failed.add(name)
-            elif not _run_job(directory, run, name, job, timeout, log):
+            elif not _run_job(forge.home, directory, run, name, job, timeout, log):
                 failed.add(name)
         status = "failure" if failed else "success"
     except (Unsupported, HangarError) as error:

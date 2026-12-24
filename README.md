@@ -8,7 +8,7 @@ A repository called `name` is hosted by you; `owner/name` is on GitHub.
 - Browse files, commits and diffs
 - Pull requests with comments, reviews and merge (no working copy needed)
 - Issues with labels
-- Actions: run your `.github/workflows` on your own machine
+- Actions: run your `.github/workflows` in Docker containers on your own machine
 - Code search, branches and compare, tags and releases, rendered README
 - Accounts with sign-in and access tokens
 - Organisations, per-repository permissions, stars and project boards
@@ -21,7 +21,7 @@ Hangar is a working name, and this is version 0.2: **it listens on your own mach
 
 ## Requirements
 
-Python 3.10 or newer, and git 2.38 or newer. Actions also need PyYAML (`pip install -e ".[actions]"`) and bash, which Git for Windows includes.
+Python 3.10 or newer, and git 2.38 or newer. Actions also need PyYAML (`pip install -e ".[actions]"`) and Docker, with the job image downloaded once: `docker pull python:3.12-slim`.
 
 ## Built with
 
@@ -31,7 +31,7 @@ Python 3.10 or newer, and git 2.38 or newer. Actions also need PyYAML (`pip inst
 | Git hosting | the system `git` (smart HTTP, `merge-tree`) |
 | Storage | SQLite |
 | Web GUI | plain HTML, CSS and JavaScript, no build step |
-| Actions | PyYAML and bash |
+| Actions | PyYAML and Docker |
 | AI review | Anthropic Python SDK (optional) |
 | Tests | `unittest` |
 | Design | Google Stitch |
@@ -169,14 +169,28 @@ Add `--json` before the command for machine-readable output.
 Workflows are **off** until you turn them on for a repository:
 
 ```
+docker pull python:3.12-slim          # once
 hangar actions enable my-project
 ```
 
-> **Once on, pushed workflows run on your computer, as you, without a sandbox.** Read [SECURITY.md](SECURITY.md).
+Each job runs in its own Docker container, removed when the job ends. Docker (Docker Desktop on Windows and macOS) must be running. Without it a run fails: **nothing is ever run directly on your computer.**
+
+A job's container:
+
+- has **no network**, so `pip install` and other downloads fail
+- gets the files of the commit in `/workspace`, without a `.git` folder or submodules
+- sees none of your files or environment variables, and runs as an unprivileged user on a read-only system: only `/workspace` and `/tmp` can be written
+- is limited to 2 GB of memory, 2 processors, 512 processes and 30 minutes
+
+The image is `python:3.12-slim`, which has Python and bash but no `git`. To use another, set `HANGAR_ACTIONS_IMAGE` where Hangar runs and `docker pull` it first; it needs `bash` and `tar`. Workflows cannot choose it, `runs-on` is ignored, and Hangar never downloads an image itself. Jobs run one at a time.
+
+Repositories that already had Actions on before this version now need Docker running and the image downloaded, and workflows that used your own tools, `git` or the network will fail. On Linux, the account that runs Hangar needs access to Docker, which amounts to root on that machine.
+
+> A container is not a perfect wall: a flaw in Docker or the system kernel could let a job out. Read [SECURITY.md](SECURITY.md).
 
 They run when you push over HTTP, open or update a pull request, or merge one, while `hangar serve` is running. `hangar actions run my-project` runs the workflows that declare `workflow_dispatch`, in your terminal; add `--workflow ci.yml` to run any one of them. A push to the repository's folder path (instead of the `http://` address) does not trigger them.
 
-Supported: `on` with `push`, `pull_request`, `workflow_dispatch` and branch filters; `jobs` with `needs` and `env`; `run` steps in bash; `actions/checkout` and `actions/setup-*` (your installed versions are used). Not supported, and reported as a failed run: `matrix`, `if`, `${{ }}` expressions, services, containers, other actions. `runs-on` is ignored.
+Supported: `on` with `push`, `pull_request`, `workflow_dispatch` and branch filters; `jobs` with `needs` and `env`; `run` steps in bash; `actions/checkout` and `actions/setup-*` (accepted, but they do nothing: the job uses what the image has). Not supported, and reported as a failed run: `matrix`, `if`, `${{ }}` expressions, services, job containers, other actions, YAML aliases.
 
 For GitHub repositories, `hangar actions list|view|rerun|run owner/name` talk to GitHub Actions; full logs, re-run and dispatch need `GITHUB_TOKEN`.
 
@@ -220,5 +234,7 @@ The server listens on `127.0.0.1` only and has no HTTPS yet, so **do not expose 
 ```
 python -m unittest discover -s tests
 ```
+
+The Actions tests that need containers are skipped without Docker and the job image.
 
 The plan and the list of what comes next are in [docs/plans/2026-12-24-hangar.md](docs/plans/2026-12-24-hangar.md).

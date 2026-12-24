@@ -3,6 +3,7 @@
 import argparse
 import getpass
 import json
+import os
 import re
 import subprocess
 import sys
@@ -343,9 +344,11 @@ def cmd_actions(args):
         actions.set_enabled(forge.path(repo), action == "enable")
         print(f"Actions {action}d for {repo}.")
         if action == "enable":
-            print("Workflows in this repository now run on this computer, as you, without a "
-                  "sandbox.\nAnyone with an account who can push one can run commands as you.\n"
-                  "Only pushes to the http:// address start runs, not pushes to the folder path.")
+            print("Workflows in this repository now run in a Docker container: no network, none of "
+                  "your files or environment.\nAnyone who can push to it can run code in that "
+                  "container.\nOnly pushes to the http:// address start runs, not pushes to the "
+                  "folder path.")
+            print(actions.sandbox_problem() or f"Docker is ready, with the image {actions.image()}.")
         return 0
     if action == "list":
         return emit(args, forge.list_runs(repo), lambda rs: table(
@@ -547,6 +550,9 @@ def build_parser():
 
 
 def main(argv=None):
+    # Windows would otherwise look for git and docker in the current folder first, where a
+    # checkout may have put its own.
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
