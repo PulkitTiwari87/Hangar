@@ -32,6 +32,13 @@ h2 { font-size: 15px; margin: 0 0 8px; }
 .account { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 .open:not([hidden]) + .account { margin-left: 0; }
 .login { max-width: 340px; margin: 8vh auto 0; display: grid; gap: 12px; }
+button.star { white-space: nowrap; }
+.board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.column { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 10px; display: grid; gap: 8px; }
+.column h2 { margin: 0; font-size: 12px; color: var(--muted); }
+.card { background: var(--raised); border: 1px solid var(--line); border-radius: 4px; padding: 8px; display: grid; gap: 8px; overflow-wrap: anywhere; }
+.card .bar { margin: 0; }
+@media (max-width: 800px) { .board { grid-template-columns: 1fr; } }
 .open input { width: 320px; max-width: 45vw; }
 .tabs { display: flex; gap: 4px; padding: 0 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .tabs a { padding: 8px 12px; color: var(--muted); border-bottom: 2px solid transparent; }

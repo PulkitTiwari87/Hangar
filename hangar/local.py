@@ -9,8 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import actions, gitio, stack
+from . import access, actions, gitio, projects, stack
 from .gitio import HangarError
+from .projects import Projects
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (
@@ -49,7 +50,7 @@ def required(value, what):
     return value.strip()
 
 
-class LocalForge:
+class LocalForge(Projects):
     actor = None  # the logged-in user on the server; the CLI signs with your git identity
 
     def as_user(self, name):
@@ -63,7 +64,7 @@ class LocalForge:
         self.repos = self.home / "repos"
         self.repos.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
-            db.executescript(SCHEMA)
+            db.executescript(SCHEMA + access.SCHEMA + projects.SCHEMA)
 
     @contextlib.contextmanager
     def _db(self, write=False):
@@ -92,8 +93,10 @@ class LocalForge:
 
     # Repositories
 
-    def list_repos(self):
-        directories = [d for d in self.repos.glob("*.git") if d.is_dir()]
+    def list_repos(self, names=None):
+        """Every repository, or only those in `names`."""
+        directories = [d for d in self.repos.glob("*.git")
+                       if d.is_dir() and (names is None or d.name[:-4] in names)]
         with ThreadPoolExecutor(8) as pool:  # one git process per repo, run side by side
             repos = list(pool.map(self._summary, directories))
         return sorted(repos, key=lambda r: (r["updated"] or "", r["name"]), reverse=True)
@@ -115,7 +118,17 @@ class LocalForge:
         subprocess.run(["git", "init", "--quiet", "--bare", "--initial-branch=main", str(directory)],
                        check=True, capture_output=True)
         (directory / "description").write_text((description or "").strip(), "utf-8")
+        self._forget(name)
         return self.get_repo(name)
+
+    def _forget(self, name):
+        """Drop what an earlier repository of this name left behind (its folder deleted by hand)."""
+        with self._db(write=True) as db:
+            db.execute("DELETE FROM cards WHERE project_id IN (SELECT id FROM projects WHERE repo=?)",
+                       (name,))
+            for table in ("projects", "items", "comments", "runs", "releases", "collaborators", "stars"):
+                db.execute(f"DELETE FROM {table} WHERE repo=?", (name,))
+            db.execute("DELETE FROM repos WHERE name=?", (name,))
 
     def get_repo(self, repo):
         directory = self.path(repo)

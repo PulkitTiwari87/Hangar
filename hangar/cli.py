@@ -108,9 +108,107 @@ def cmd_token(args):
         print("Revoked.")
 
 
+def _access():
+    from .access import Access
+    return Access(_auth())
+
+
+def cmd_org(args):
+    auth = _auth()
+    if args.action == "list":
+        rows = [{"name": o["name"], "members": ", ".join(
+            f"{m['user']} ({m['role']})" for m in auth.org(o["name"])["members"])}
+                for o in auth.list_orgs()]
+        return emit(args, rows, lambda rs: table(rs, "name", "members"))
+    if args.action == "create":
+        auth.create_org(args.org, args.owner)
+    elif args.action == "add":
+        auth.set_member(args.org, args.user, args.role)
+    else:
+        auth.remove_member(args.org, args.user)
+    emit(args, auth.org(args.org), lambda o: table(o["members"], "user", "role"))
+
+
+def cmd_access(args):
+    access = _access()
+    if args.action == "show":
+        result = access.describe(args.repo)
+    elif args.action == "owner":
+        result = access.set_owner(args.repo, args.owner)
+    elif args.action == "visibility":
+        result = access.set_visibility(args.repo, args.visibility)
+    elif args.action == "grant":
+        result = access.grant(args.repo, args.user, args.role)
+    else:
+        result = access.revoke(args.repo, args.user)
+
+    def render(a):
+        owner = a["owner"] or "none (only server administrators can see it)"
+        print(f"owner: {clean(owner)}\nvisibility: {a['visibility']}")
+        if a["collaborators"]:
+            table(a["collaborators"], "user", "role")
+    emit(args, result, render)
+
+
+def cmd_star(args):
+    access = _access()
+    if args.action == "list":
+        return emit(args, access.starred(args.user),
+                    lambda names: table([{"name": n} for n in names], "name"))
+    with access.forge._db() as db:
+        row = access.auth._user(db, args.user)
+    user = {"id": row["id"], "admin": bool(row["admin"])}
+    access.require(user, args.repo, "read")
+    access.star(user, args.repo, args.action == "add")
+    print(f"{'Starred' if args.action == 'add' else 'Unstarred'} {args.repo} for {args.user}.")
+
+
+def cmd_project(args):
+    forge = forge_for(args.repo)
+    if "/" in args.repo:
+        raise HangarError("projects work for hosted repositories only")
+    action = args.action
+    if action in ("list", "delete"):
+        result = (forge.list_projects(args.repo) if action == "list"
+                  else forge.delete_project(args.repo, args.id))
+        return emit(args, result, lambda ps: table(ps, "id", "title", "cards"))
+    if action == "create":
+        project = forge.create_project(args.repo, args.title)
+    elif action == "show":
+        project = forge.get_project(args.repo, args.id)
+    elif action == "add":
+        project = forge.add_card(args.repo, args.id, number=args.item, note=args.note,
+                                 column=args.column)
+    elif action == "move":
+        project = forge.move_card(args.repo, args.id, args.card, args.column)
+    else:
+        project = forge.remove_card(args.repo, args.id, args.card)
+
+    def render(p):
+        print(f"project {p['id']}  {clean(p['title'])}")
+        for column, cards in p["columns"].items():
+            print(f"\n{column}")
+            for c in cards:
+                what = c["note"] if c["number"] is None else f"#{c['number']} {c['title']}"
+                print(f"  [{c['id']}] {clean(what)}")
+    emit(args, project, render)
+
+
 def cmd_repo(args):
     if args.action == "create":
+        if args.internal and not args.owner:
+            raise HangarError("--internal needs --owner")
+        access = _access() if args.owner else None
+        if access:
+            access.check_owner(args.owner)  # before anything is created
         repo = forge_for(None).create_repo(args.name, args.description)
+        if access:
+            access.set_owner(repo["name"], args.owner)
+            if args.internal:
+                access.set_visibility(repo["name"], "internal")
+        else:
+            print(f"No owner given, so only server administrators can see it on the server.\n"
+                  f"  hangar access owner {repo['name']} NAME", file=sys.stderr)
         emit(args, repo, lambda r: print(
             f"Created {r['name']}\n  git remote add origin http://127.0.0.1:8470/{r['name']}.git\n"
             f"  git push -u origin {r['default_branch']}\n"
@@ -282,7 +380,8 @@ def build_parser():
         dest="action", required=True)
     stdin = arg("--password-stdin", action="store_true", help="read the password from stdin")
     add(user, "add", cmd_user, "create an account", arg("name"),
-        arg("--admin", action="store_true", help="may use GitHub and AI features"), stdin)
+        arg("--admin", action="store_true",
+            help="sees and changes every repository; may use GitHub and AI"), stdin)
     add(user, "list", cmd_user, "list accounts")
     add(user, "passwd", cmd_user, "change a password", arg("name"), stdin)
     add(user, "remove", cmd_user, "delete an account and its tokens", arg("name"))
@@ -294,7 +393,46 @@ def build_parser():
 
     repo = commands.add_parser("repo", help="repositories").add_subparsers(dest="action", required=True)
     add(repo, "create", cmd_repo, "create a repository",
-        arg("name"), arg("-d", "--description", default=""))
+        arg("name"), arg("-d", "--description", default=""),
+        arg("--owner", help="user or organisation that owns it"),
+        arg("--internal", action="store_true", help="readable by every account (needs --owner)"))
+
+    org = commands.add_parser("org", help="organisations").add_subparsers(dest="action", required=True)
+    add(org, "create", cmd_org, "create one", arg("org"), arg("--owner", required=True))
+    add(org, "list", cmd_org, "list them with their members")
+    add(org, "add", cmd_org, "add a member or change their role", arg("org"), arg("user"),
+        arg("--role", choices=["member", "owner"], default="member"))
+    add(org, "remove", cmd_org, "remove a member", arg("org"), arg("user"))
+
+    access = commands.add_parser("access", help="who may use a repository").add_subparsers(
+        dest="action", required=True)
+    add(access, "show", cmd_access, "owner, visibility and collaborators", arg("repo"))
+    add(access, "owner", cmd_access, "give it to a user or organisation", arg("repo"), arg("owner"))
+    add(access, "visibility", cmd_access, "private, or internal (every account reads)",
+        arg("repo"), arg("visibility", choices=["private", "internal"]))
+    add(access, "grant", cmd_access, "add a collaborator", arg("repo"), arg("user"),
+        arg("role", choices=["read", "write", "admin"]))
+    add(access, "revoke", cmd_access, "remove a collaborator", arg("repo"), arg("user"))
+
+    star = commands.add_parser("star", help="starred repositories").add_subparsers(
+        dest="action", required=True)
+    add(star, "add", cmd_star, "star for a user", arg("user"), arg("repo"))
+    add(star, "remove", cmd_star, "unstar", arg("user"), arg("repo"))
+    add(star, "list", cmd_star, "a user's stars", arg("user"))
+
+    project = commands.add_parser("project", help="project boards").add_subparsers(
+        dest="action", required=True)
+    repo_name, board = arg("repo"), arg("id", type=int)
+    card, column = arg("card", type=int), arg("column", choices=["todo", "doing", "done"])
+    add(project, "list", cmd_project, "boards of a repository", repo_name)
+    add(project, "create", cmd_project, "create a board", repo_name, arg("title"))
+    add(project, "show", cmd_project, "show a board", repo_name, board)
+    add(project, "add", cmd_project, "add an issue, pull request or note", repo_name, board,
+        arg("--item", type=int, help="issue or pull request number"), arg("--note"),
+        arg("--column", choices=["todo", "doing", "done"], default="todo"))
+    add(project, "move", cmd_project, "move a card", repo_name, board, card, column)
+    add(project, "remove", cmd_project, "remove a card", repo_name, board, card)
+    add(project, "delete", cmd_project, "delete a board", repo_name, board)
     add(repo, "list", cmd_repo, "list repositories",
         arg("--github", action="store_true", help="your GitHub repositories"))
     add(repo, "view", cmd_repo, "show one repository", arg("name"))

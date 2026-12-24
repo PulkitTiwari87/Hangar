@@ -1,4 +1,4 @@
-"""Accounts, browser sessions and access tokens.
+"""Accounts, organisations, browser sessions and access tokens.
 
 Passwords are stored as scrypt hashes. Sessions and tokens are long random strings; only their
 SHA-256 is stored, so a copy of the database does not let anyone log in.
@@ -26,11 +26,18 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, name TEXT NOT NULL,
     hash TEXT NOT NULL UNIQUE, created TEXT NOT NULL, last_used TEXT);
+CREATE TABLE IF NOT EXISTS orgs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS org_members (
+    org_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL,
+    PRIMARY KEY (org_id, user_id));
 """
 
 SESSION_DAYS = 7
 MIN_PASSWORD = 10
 MAX_PASSWORD = 200
+ORG_ROLES = ("owner", "member")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 # One of the settings OWASP lists for scrypt. Each hash records its own, so this can be raised.
 _SCRYPT = {"n": 2 ** 14, "r": 8, "p": 5}
@@ -72,6 +79,16 @@ def check_password(password):
     return password
 
 
+def _check_name(db, name):
+    """Users and organisations share one set of names, so an owner is never ambiguous."""
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise HangarError("a name is 1 to 39 letters, digits or hyphens, "
+                          "and does not start with a hyphen")
+    if db.execute("SELECT 1 FROM users WHERE name=? UNION SELECT 1 FROM orgs WHERE name=?",
+                  (name, name)).fetchone():
+        raise HangarError(f"a user or organisation named {name} already exists", 409)
+
+
 class Auth:
     def __init__(self, forge):
         self.forge = forge
@@ -89,13 +106,9 @@ class Auth:
         return row
 
     def add_user(self, name, password, admin=False):
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
-            raise HangarError("a user name is 1 to 39 letters, digits or hyphens, "
-                              "and does not start with a hyphen")
         stored = _hash_password(check_password(password))
         with self.forge._db(write=True) as db:
-            if db.execute("SELECT 1 FROM users WHERE name=?", (name,)).fetchone():
-                raise HangarError(f"user already exists: {name}", 409)
+            _check_name(db, name)
             db.execute("INSERT INTO users (name, password, admin, created) VALUES (?,?,?,?)",
                        (name, stored, int(bool(admin)), now()))
 
@@ -118,8 +131,73 @@ class Auth:
     def remove_user(self, name):
         with self.forge._db(write=True) as db:
             user = self._user(db, name)
-            for table, column in (("sessions", "user_id"), ("tokens", "user_id"), ("users", "id")):
-                db.execute(f"DELETE FROM {table} WHERE {column}=?", (user["id"],))
+            # Their repositories lose their owner and become server administrators' only.
+            db.execute("UPDATE repos SET owner_user=NULL WHERE owner_user=?", (user["id"],))
+            for table in ("sessions", "tokens", "org_members", "collaborators", "stars"):
+                db.execute(f"DELETE FROM {table} WHERE user_id=?", (user["id"],))
+            db.execute("DELETE FROM users WHERE id=?", (user["id"],))
+
+    # Organisations
+
+    def _org(self, db, name):
+        row = db.execute("SELECT * FROM orgs WHERE name=?", (name,)).fetchone()
+        if not row:
+            raise HangarError(f"no such organisation: {name}", 404)
+        return row
+
+    def create_org(self, name, owner):
+        with self.forge._db(write=True) as db:
+            _check_name(db, name)
+            user = self._user(db, owner)
+            number = db.execute("INSERT INTO orgs (name, created) VALUES (?,?)",
+                                (name, now())).lastrowid
+            db.execute("INSERT INTO org_members VALUES (?,?,'owner')", (number, user["id"]))
+
+    def org(self, name):
+        with self.forge._db() as db:
+            org = self._org(db, name)
+            members = [dict(r) for r in db.execute(
+                "SELECT u.name AS user, m.role FROM org_members m JOIN users u ON u.id=m.user_id "
+                "WHERE m.org_id=? ORDER BY u.name", (org["id"],))]
+        return {"name": org["name"], "members": members}
+
+    def list_orgs(self, user=None):
+        """All organisations, or the ones `user` belongs to (all of them for an administrator)."""
+        with self.forge._db() as db:
+            rows = db.execute(
+                "SELECT o.name, m.role FROM orgs o LEFT JOIN org_members m "
+                "ON m.org_id=o.id AND m.user_id=? ORDER BY o.name", (user["id"] if user else 0,))
+            return [dict(r) for r in rows if not user or user["admin"] or r["role"]]
+
+    def org_role(self, name, user_id):
+        with self.forge._db() as db:
+            row = db.execute("SELECT role FROM org_members WHERE org_id=? AND user_id=?",
+                             (self._org(db, name)["id"], user_id)).fetchone()
+        return row["role"] if row else None
+
+    def _keep_an_owner(self, db, org, user):
+        owners = [r[0] for r in db.execute(
+            "SELECT user_id FROM org_members WHERE org_id=? AND role='owner'", (org["id"],))]
+        if owners == [user["id"]]:
+            raise HangarError(f"{user['name']} is the last owner of {org['name']}")
+
+    def set_member(self, org, name, role):
+        if role not in ORG_ROLES:
+            raise HangarError("an organisation role is owner or member")
+        with self.forge._db(write=True) as db:
+            org, user = self._org(db, org), self._user(db, name)
+            if role != "owner":
+                self._keep_an_owner(db, org, user)
+            db.execute("INSERT OR REPLACE INTO org_members VALUES (?,?,?)",
+                       (org["id"], user["id"], role))
+
+    def remove_member(self, org, name):
+        with self.forge._db(write=True) as db:
+            org, user = self._org(db, org), self._user(db, name)
+            self._keep_an_owner(db, org, user)
+            if not db.execute("DELETE FROM org_members WHERE org_id=? AND user_id=?",
+                              (org["id"], user["id"])).rowcount:
+                raise HangarError(f"{name} is not a member", 404)
 
     # Logging in
 

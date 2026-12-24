@@ -167,19 +167,26 @@ function stackPanel(stack) {
 
 // Views. Each returns the nodes for <main>.
 
+const starButton = (repo) => button(`${repo.starred ? "★" : "☆"} ${repo.stars}`, async () => {
+  await api(repo.starred ? "unstar" : "star", { repo: repo.name }, true);
+  await render();
+}, "star");
+
 async function reposView() {
-  const repos = await api("repos", {});
+  const repos = (await api("repos", {})).sort((a, b) => b.starred - a.starred); // starred first
   const list = h("div", null);
   const draw = (filter) => list.replaceChildren(rows(
     repos.filter((r) => r.name.toLowerCase().includes(filter.toLowerCase())).map((r) =>
       h("div", { class: "row repo" },
         h("div", { class: "grow" },
-          h("div", null, h("a", { class: "mono name", href: link("code", { repo: r.name }) }, r.name), chip(r.default_branch)),
-          h("div", { class: "muted" }, r.description)),
-        h("span", { class: "muted mono" }, ago(r.updated) || "empty"))),
+          h("div", null, h("a", { class: "mono name", href: link("code", { repo: r.name }) }, r.name), chip(r.default_branch), " ", chip(r.visibility)),
+          h("div", { class: "muted" }, [r.owner || "no owner", r.description].filter(Boolean).join(" · "))),
+        h("span", { class: "muted mono" }, ago(r.updated) || "empty"),
+        starButton(r))),
     repos.length ? "No repository matches." : "No repositories yet. Create one, then push to it."));
   draw("");
-  const creator = form([["name", "Repository name"], ["description", "Short description"]], "Create", async (v) => {
+  const creator = form([["name", "Repository name"], ["description", "Short description"], ["owner", "Owner: an organisation you own (yourself if empty)"]], "Create", async (v) => {
+    if (!v.owner) delete v.owner;
     await api("create_repo", v, true);
     location.hash = link("code", { repo: v.name });
   });
@@ -477,21 +484,120 @@ async function tokensView() {
   ];
 }
 
+async function projectsView({ repo }) {
+  const projects = await api("projects", { repo });
+  return [
+    h("h1", null, "Projects"),
+    form([["title", "New board, for example Sprint 1"]], "Create board", async (v) => {
+      const board = await api("create_project", { repo, ...v }, true);
+      location.hash = link("board", { repo, id: board.id });
+    }),
+    rows(projects.map((p) => h("div", { class: "row" },
+      h("a", { class: "grow", href: link("board", { repo, id: p.id }) }, p.title),
+      h("span", { class: "muted" }, plural(p.cards, "card")))), "No boards yet."),
+  ];
+}
+
+const COLUMNS = [["todo", "To do"], ["doing", "In progress"], ["done", "Done"]];
+
+async function boardView({ repo, id }) {
+  const board = await api("project", { repo, id });
+  const change = async (name, extra) => { await api(name, { repo, id: board.id, ...extra }, true); await render(); };
+  const card = (c, index) => h("div", { class: "card" },
+    c.number == null ? h("div", null, c.note)
+      : h("div", null, h("a", { href: link("item", { repo, kind: c.kind, number: c.number }) }, `#${c.number} ${c.title}`), " ", badge(c.state)),
+    h("div", { class: "bar" },
+      index > 0 && button("←", () => change("move_card", { card: c.id, column: COLUMNS[index - 1][0] })),
+      index < 2 && button("→", () => change("move_card", { card: c.id, column: COLUMNS[index + 1][0] })),
+      button("Remove", () => change("remove_card", { card: c.id }), "danger push")));
+  return [
+    h("div", { class: "bar" }, h("h1", null, board.title),
+      button("Delete board", async () => { await api("delete_project", { repo, id: board.id }, true); location.hash = link("projects", { repo }); }, "danger push")),
+    form([["number", "Issue or pull request number"], ["note", "or a note"]], "Add to To do", (v) =>
+      change("add_card", v.number ? { number: v.number } : { note: v.note })),
+    h("div", { class: "board" }, COLUMNS.map(([key, title], index) =>
+      h("section", { class: "column" }, h("h2", null, `${title} · ${board.columns[key].length}`),
+        board.columns[key].map((c) => card(c, index))))),
+  ];
+}
+
+const select = (label, options, value) => h("select", { "aria-label": label },
+  options.map((o) => h("option", { value: o, selected: o === value }, o)));
+
+async function settingsView({ repo }) {
+  const access = await api("access", { repo });
+  const change = async (name, extra) => { await api(name, { repo, ...extra }, true); await render(); };
+  const visibility = select("Visibility", ["private", "internal"], access.visibility);
+  visibility.addEventListener("change", () => act(visibility, () => change("set_visibility", { visibility: visibility.value })));
+  const role = select("Role", ["read", "write", "admin"], "read");
+  return [
+    h("h1", null, "Settings"),
+    panel(h("strong", null, "Visibility"), h("div", { class: "form" }, visibility,
+      h("div", { class: "muted" }, "Internal: every account on this server can read it. Nothing is visible without signing in."))),
+    panel(h("strong", null, `Owner: ${access.owner || "none"}`), form([["owner", "Move to user or organisation"]], "Move", (v) => change("set_owner", v))),
+    section("Collaborators", plural(access.collaborators.length, "person").replace("persons", "people")),
+    rows(access.collaborators.map((c) => h("div", { class: "row" },
+      h("span", { class: "grow mono" }, c.user), chip(c.role),
+      button("Remove", () => change("revoke", { user: c.user }), "danger"))), "No collaborators."),
+    (() => {
+      const add = form([["user", "User name"]], "Add or change", (v) => change("grant", { user: v.user, role: role.value }));
+      add.prepend(role);
+      return add;
+    })(),
+  ];
+}
+
+async function orgsView() {
+  const orgs = await api("orgs", {});
+  return [
+    h("h1", null, "Organisations"),
+    form([["name", "New organisation name"]], "Create organisation", async (v) => {
+      await api("create_org", v, true);
+      location.hash = link("org", v);
+    }),
+    rows(orgs.map((o) => h("div", { class: "row" },
+      h("a", { class: "grow mono", href: link("org", { name: o.name }) }, o.name),
+      o.role ? chip(o.role) : null)), "You are not in any organisation."),
+  ];
+}
+
+async function orgView({ name }) {
+  const org = await api("org", { name });
+  const change = async (method, extra) => { await api(method, { org: org.name, ...extra }, true); await render(); };
+  const role = select("Role", ["member", "owner"], "member");
+  const add = form([["user", "User name"]], "Add or change", (v) => change("set_member", { user: v.user, role: role.value }));
+  add.prepend(role);
+  return [
+    h("h1", null, org.name),
+    h("p", { class: "muted" }, "Owners control its repositories and members. Members can read its repositories."),
+    rows(org.members.map((m) => h("div", { class: "row" },
+      h("span", { class: "grow mono" }, m.user), chip(m.role),
+      button("Remove", async () => {
+        await api("remove_member", { org: org.name, user: m.user }, true);
+        // Having left, this page is no longer ours to see.
+        if (m.user === me.name) location.hash = "#orgs"; else await render();
+      }, "danger"))), "No members."),
+    add,
+  ];
+}
+
 function drawAccount() {
   $("open").hidden = !me || !me.admin; // GitHub is reached with the owner's token: administrators only
   $("account").replaceChildren(...(me ? [
     h("span", { class: "muted" }, me.name),
+    h("a", { href: "#orgs" }, "Organisations"),
     h("a", { href: "#tokens" }, "Tokens"),
     button("Sign out", async () => { await api("logout", {}, true); me = null; location.hash = ""; await render(); }),
   ] : []));
 }
 
 const VIEWS = {
-  tokens: tokensView,
+  tokens: tokensView, orgs: orgsView, org: orgView,
+  projects: projectsView, board: boardView, settings: settingsView,
   repos: reposView, code: codeView, commits: commitsView, commit: commitView, list: listView, item: itemView,
   search: searchView, branches: branchesView, compare: compareView, runs: runsView, run: runView, releases: releasesView,
 };
-const TAB_OF = { commit: "commits", search: "code", compare: "branches", run: "runs" };
+const TAB_OF = { commit: "commits", search: "code", compare: "branches", run: "runs", board: "projects" };
 
 function drawTabs(view, params) {
   const { repo, kind } = params;
@@ -507,6 +613,11 @@ function drawTabs(view, params) {
     ["issue", "Issues", link("list", { repo, kind: "issue" })],
     ["runs", "Actions", link("runs", { repo })],
     ["releases", "Releases", link("releases", { repo })],
+    // Hosted repositories only; the server decides who may open them.
+    ...(repo.includes("/") ? [] : [
+      ["projects", "Projects", link("projects", { repo })],
+      ["settings", "Settings", link("settings", { repo })],
+    ]),
   ].map(([key, label, href]) => h("a", { href, "aria-current": key === active && "page" }, label)));
 }
 

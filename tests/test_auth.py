@@ -93,7 +93,7 @@ class Api(Hosted):
 
     def test_nothing_is_readable_or_writable_without_logging_in(self):
         from hangar import server
-        for name, (method, _, _) in server.API.items():
+        for name, (method, *_) in server.API.items():
             status, _, _ = self.open("/api/" + name, {} if method == "POST" else None)
             self.assertEqual(status, 401, name)
         for name in ("me", "tokens"):

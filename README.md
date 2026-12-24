@@ -11,11 +11,12 @@ A repository called `name` is hosted by you; `owner/name` is on GitHub.
 - Actions: run your `.github/workflows` on your own machine
 - Code search, branches and compare, tags and releases, rendered README
 - Accounts with sign-in and access tokens
+- Organisations, per-repository permissions, stars and project boards
 - Tech stack of each repository: languages and tools
 - Claude summaries and reviews of pull requests (optional)
 - No framework and no database server
 
-Hangar is a working name, and this is version 0.2: **it listens on your own machine only, and every account can read and write every repository.** It covers the everyday parts of GitHub, not all of it: there are no forks, stars, wikis, projects, packages, Pages or organisations.
+Hangar is a working name, and this is version 0.2: **it listens on your own machine only.** It covers the everyday parts of GitHub, not all of it: there are no forks, wikis, packages or Pages yet.
 
 ## Requirements
 
@@ -39,7 +40,7 @@ Python 3.10 or newer, and git 2.38 or newer. Actions also need PyYAML (`pip inst
 ```
 pip install -e .
 hangar user add alice --admin
-hangar repo create my-project
+hangar repo create my-project --owner alice
 hangar serve
 ```
 
@@ -66,6 +67,41 @@ hangar token revoke NAME ID
 - A password has at least 10 characters. Signing in is locked for five minutes after five wrong tries.
 - Only administrators can reach GitHub repositories and Claude review through the server, because both use your own `GITHUB_TOKEN` and Anthropic account.
 - The `hangar` command works on the data folder directly, so it needs no sign-in: whoever can read that folder is in charge.
+
+## Permissions
+
+Each hosted repository has an **owner**, a user or an organisation, and is **private** (the default) or **internal**, which every account can read. Nothing is visible without signing in.
+
+| Role | May |
+|---|---|
+| read | browse, clone, open issues, comment, star |
+| write | also push, open and merge pull requests, review, release, run Actions, edit boards |
+| admin | also set visibility and collaborators |
+
+Closing or reopening an issue needs write access, even for the person who opened it.
+
+- A repository's owner is its admin and is the only one who can move it. Owners of an organisation are admins of its repositories; its members can read them. Anyone else gets a role only as a **collaborator**.
+- **Server administrators (`user add --admin`) can read and change everything**, private repositories included.
+- Removing an organisation's last owner with `hangar user remove` leaves it without one; a server administrator can add another.
+- A repository with no owner is for server administrators only. That is every repository made before this version, and any made with `hangar repo create` without `--owner`. **After upgrading, give them owners**, or other accounts lose sight of them:
+
+```
+hangar access owner my-project alice
+hangar access grant my-project bob write
+hangar org create acme --owner alice
+hangar org add acme bob
+hangar access owner my-project acme
+```
+
+Creating a repository tells you whether a name is already taken, even by one you cannot see. In the GUI, see **Organisations**, and each repository's **Settings** and **Projects** tabs.
+
+```
+hangar org create NAME --owner USER | list | add ORG USER [--role owner] | remove ORG USER
+hangar access show REPO | owner REPO NAME | visibility REPO private|internal | grant REPO USER ROLE | revoke REPO USER
+hangar star add USER REPO | remove USER REPO | list USER
+hangar project create REPO "Title" | list REPO | show REPO ID | add REPO ID --item 3 (or --note "text")
+hangar project move REPO ID CARD todo|doing|done | remove REPO ID CARD | delete REPO ID
+```
 
 ## Command line
 

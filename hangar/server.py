@@ -21,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
 from . import actions, forge_for, gitio
+from .access import VISIBILITIES, Access
 from .auth import SESSION_DAYS, Auth
 from .gitio import HangarError
 from .local import LocalForge
@@ -35,34 +36,48 @@ GIT_PATH = re.compile(r"/([A-Za-z0-9._-]+?)(?:\.git)?/(info/refs|git-upload-pack
 SERVICES = ("git-upload-pack", "git-receive-pack")
 MAX_API_BODY = 1_000_000
 
-# name: (HTTP method, forge method, accepted parameters)
+# name: (HTTP method, forge method or None, accepted parameters, role needed on the repository)
+# "any" means any account; those methods check what they need themselves.
 API = {
-    "repos": ("GET", "list_repos", ()),
-    "repo": ("GET", "get_repo", ("repo",)),
-    "tree": ("GET", "tree", ("repo", "ref", "path")),
-    "blob": ("GET", "blob", ("repo", "path", "ref")),
-    "log": ("GET", "log", ("repo", "ref", "limit")),
-    "commit": ("GET", "commit", ("repo", "sha")),
-    "items": ("GET", "list_items", ("repo", "kind", "state")),
-    "item": ("GET", "get_item", ("repo", "kind", "number")),
-    "create_repo": ("POST", "create_repo", ("name", "description")),
-    "create_pr": ("POST", "create_pr", ("repo", "title", "head", "base", "body")),
-    "create_issue": ("POST", "create_issue", ("repo", "title", "body", "labels")),
-    "comment": ("POST", "comment", ("repo", "kind", "number", "body", "verdict")),
-    "set_state": ("POST", "set_state", ("repo", "kind", "number", "state")),
-    "merge_pr": ("POST", "merge_pr", ("repo", "number")),
-    "ai": ("POST", None, ("repo", "number", "task", "post")),
-    "runs": ("GET", "list_runs", ("repo",)),
-    "run": ("GET", "get_run", ("repo", "id")),
-    "run_workflow": ("POST", "run_workflow", ("repo", "ref", "workflow")),
-    "rerun": ("POST", "rerun", ("repo", "id")),
-    "stack": ("GET", "stack", ("repo", "ref")),
-    "search": ("GET", "search", ("repo", "query", "ref")),
-    "compare": ("GET", "compare", ("repo", "base", "head")),
-    "releases": ("GET", "list_releases", ("repo",)),
-    "create_release": ("POST", "create_release", ("repo", "tag", "title", "notes", "ref")),
+    "repos": ("GET", "list_repos", (), "any"),
+    "repo": ("GET", "get_repo", ("repo",), "read"),
+    "tree": ("GET", "tree", ("repo", "ref", "path"), "read"),
+    "blob": ("GET", "blob", ("repo", "path", "ref"), "read"),
+    "log": ("GET", "log", ("repo", "ref", "limit"), "read"),
+    "commit": ("GET", "commit", ("repo", "sha"), "read"),
+    "items": ("GET", "list_items", ("repo", "kind", "state"), "read"),
+    "item": ("GET", "get_item", ("repo", "kind", "number"), "read"),
+    "create_repo": ("POST", "create_repo", ("name", "description", "owner", "visibility"), "any"),
+    "create_pr": ("POST", "create_pr", ("repo", "title", "head", "base", "body"), "write"),
+    "create_issue": ("POST", "create_issue", ("repo", "title", "body", "labels"), "read"),
+    "comment": ("POST", "comment", ("repo", "kind", "number", "body", "verdict"), "read"),
+    "set_state": ("POST", "set_state", ("repo", "kind", "number", "state"), "write"),
+    "merge_pr": ("POST", "merge_pr", ("repo", "number"), "write"),
+    "ai": ("POST", None, ("repo", "number", "task", "post"), "read"),
+    "runs": ("GET", "list_runs", ("repo",), "read"),
+    "run": ("GET", "get_run", ("repo", "id"), "read"),
+    "run_workflow": ("POST", "run_workflow", ("repo", "ref", "workflow"), "write"),
+    "rerun": ("POST", "rerun", ("repo", "id"), "write"),
+    "stack": ("GET", "stack", ("repo", "ref"), "read"),
+    "search": ("GET", "search", ("repo", "query", "ref"), "read"),
+    "compare": ("GET", "compare", ("repo", "base", "head"), "read"),
+    "releases": ("GET", "list_releases", ("repo",), "read"),
+    "create_release": ("POST", "create_release", ("repo", "tag", "title", "notes", "ref"), "write"),
+    "star": ("POST", None, ("repo",), "read"),
+    "unstar": ("POST", None, ("repo",), "read"),
+    "access": ("GET", None, ("repo",), "admin"),
+    "set_visibility": ("POST", None, ("repo", "visibility"), "admin"),
+    "set_owner": ("POST", None, ("repo", "owner"), "admin"),
+    "grant": ("POST", None, ("repo", "user", "role"), "admin"),
+    "revoke": ("POST", None, ("repo", "user"), "admin"),
+    "projects": ("GET", "list_projects", ("repo",), "read"),
+    "project": ("GET", "get_project", ("repo", "id"), "read"),
+    "create_project": ("POST", "create_project", ("repo", "title"), "write"),
+    "delete_project": ("POST", "delete_project", ("repo", "id"), "write"),
+    "add_card": ("POST", "add_card", ("repo", "id", "number", "note", "column"), "write"),
+    "move_card": ("POST", "move_card", ("repo", "id", "card", "column"), "write"),
+    "remove_card": ("POST", "remove_card", ("repo", "id", "card"), "write"),
 }
-
 
 # The caller's own account: name: (HTTP method, accepted parameters)
 ACCOUNT = {
@@ -72,6 +87,11 @@ ACCOUNT = {
     "tokens": ("GET", ()),
     "create_token": ("POST", ("name",)),
     "revoke_token": ("POST", ("id",)),
+    "orgs": ("GET", ()),
+    "org": ("GET", ("name",)),
+    "create_org": ("POST", ("name",)),
+    "set_member": ("POST", ("org", "user", "role")),
+    "remove_member": ("POST", ("org", "user")),
 }
 COOKIE = "hangar_session"
 
@@ -180,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
         if name in ACCOUNT:
             expected, accepted = ACCOUNT[name]
         elif name in API:
-            expected, attribute, accepted = API[name]
+            expected, attribute, accepted, level = API[name]
         else:
             expected = None
         if expected != method:
@@ -210,15 +230,67 @@ class Handler(BaseHTTPRequestHandler):
         # GitHub and Claude are reached with the server owner's own credentials.
         if not user["admin"] and (name == "ai" or not isinstance(forge, LocalForge)):
             return self._fail(403, "only an administrator can use GitHub and AI features")
+        hosted = isinstance(forge, LocalForge)
+        if not hosted and name != "ai" and not (attribute and hasattr(forge, attribute)):
+            raise HangarError("this works for hosted repositories only")
+        access = self.server.access
+        if hosted and level != "any":
+            access.require(user, params.get("repo"), level)
+            if name == "comment" and params.get("verdict"):
+                access.require(user, params.get("repo"), "write")
         if name == "ai":
             from . import ai
             return self._json(ai.run(forge, **params))
-        result = getattr(forge, attribute)(**params)
+        if attribute is None:
+            return self._json(self._manage(name, user, params))
+        if name == "repos":
+            return self._json(access.annotate(user, forge.list_repos(access.readable(user))))
+        if name == "create_repo":
+            result = self._create_repo(forge, user, params)
+        else:
+            result = getattr(forge, attribute)(**params)
         if name in ("repo", "create_repo"):
             result.pop("path", None)  # a folder on the server
-        if name in ("repo", "create_repo") and "clone_url" not in result:
-            result["clone_url"] = f"http://{host}/{result['name']}.git"
+            if hosted:
+                access.annotate(user, [result])
+            if "clone_url" not in result:
+                result["clone_url"] = f"http://{host}/{result['name']}.git"
         self._json(result)
+
+    def _create_repo(self, forge, user, params):
+        access = self.server.access
+        owner = params.pop("owner", None) or user["name"]
+        visibility = params.pop("visibility", None) or "private"
+        if not isinstance(owner, str) or not access.can_create_under(user, owner):
+            raise HangarError("you can create repositories for yourself and organisations you own", 403)
+        if visibility not in VISIBILITIES:
+            raise HangarError("visibility is private or internal")
+        access.check_owner(owner)
+        result = forge.create_repo(**params)
+        access.set_owner(result["name"], owner)
+        access.set_visibility(result["name"], visibility)
+        return result
+
+    def _manage(self, name, user, params):
+        """Stars, and a repository's owner, visibility and collaborators."""
+        access = self.server.access
+        repo = params.pop("repo")
+        if name in ("star", "unstar"):
+            access.star(user, repo, name == "star")
+            return {}
+        if name == "access":
+            return access.describe(repo)
+        if name == "set_owner":
+            # A collaborator with the admin role manages a repository but cannot take it.
+            if not user["admin"] and not access.owns(user, repo):
+                raise HangarError("only an owner can move a repository", 403)
+            owner = params.get("owner")
+            if not isinstance(owner, str):
+                raise HangarError("owner is required")
+            if not access.can_create_under(user, owner):
+                raise HangarError("you can move it to yourself or an organisation you own", 403)
+            return access.set_owner(repo, owner)
+        return getattr(access, name)(repo, **params)
 
     def _account(self, name, user, params):
         auth = self.server.auth
@@ -238,16 +310,44 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Authorization"):  # revoking a leaked token must end its access
                 return self._fail(403, "sign in with your password to create a token")
             return self._json({"token": auth.create_token(user["name"], params.get("name"))})
-        auth.revoke_token(user["name"], params.get("id"))
-        self._json(auth.list_tokens(user["name"]))
+        if name == "revoke_token":
+            auth.revoke_token(user["name"], params.get("id"))
+            return self._json(auth.list_tokens(user["name"]))
+        self._json(self._organisation(name, user, params))
+
+    def _organisation(self, name, user, params):
+        auth = self.server.auth
+        if name == "orgs":
+            return auth.list_orgs(user)
+        if name == "create_org":
+            auth.create_org(params.get("name"), user["name"])
+            return auth.org(params.get("name"))
+        org = params.get("name" if name == "org" else "org")
+        role = auth.org_role(org, user["id"])
+        if not role and not user["admin"]:  # outsiders cannot tell it exists
+            raise HangarError(f"no such organisation: {org}", 404)
+        if name == "org":
+            return auth.org(org)
+        leaving = name == "remove_member" and str(params.get("user")).lower() == user["name"].lower()
+        if role != "owner" and not user["admin"] and not leaving:
+            raise HangarError("only an owner manages members", 403)
+        if name == "set_member":
+            auth.set_member(org, params.get("user"), params.get("role"))
+        else:
+            auth.remove_member(org, params.get("user"))
+        return {} if leaving else auth.org(org)
 
     # git smart HTTP
 
     def _git(self, method, repo, action, query):
         # Before the repository is looked up, so strangers cannot learn which names exist.
-        if not self._git_user():
+        user = self._git_user()
+        if not user:
             return self._fail(401, "use an access token as the password",
                               [("WWW-Authenticate", 'Basic realm="Hangar"')])
+        # Checked on the advertisement and again on the transfer itself.
+        pushing = "git-receive-pack" in (action, query.get("service"))
+        self.server.access.require(user, repo, "write" if pushing else "read")
         directory = self.server.local.path(repo)
         env = dict(os.environ)
         protocol = self.headers.get("Git-Protocol", "")
@@ -320,6 +420,7 @@ def make_server(port=8470, local=None, quiet=False):
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.local = local or LocalForge()
     server.auth = Auth(server.local)
+    server.access = Access(server.auth)
     server.quiet = quiet
     return server
 
