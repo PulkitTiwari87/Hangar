@@ -1,5 +1,6 @@
 """Who may do what: organisations, repository roles, stars and projects, over a real server."""
 
+import ast
 import contextlib
 import io
 import json
@@ -7,6 +8,7 @@ import os
 import shutil
 import subprocess
 import unittest
+from pathlib import Path
 from urllib.parse import urlencode
 
 from hangar import cli, server
@@ -62,6 +64,13 @@ class Shared(Hosted):
 
 
 class Rules(Shared):
+    def test_no_two_routes_share_a_name(self):
+        """A repeated name in a table silently replaces the earlier route."""
+        source = ast.parse(Path(server.__file__).read_text("utf-8"))
+        names = [key.value for node in source.body if isinstance(node, ast.Assign)
+                 and node.targets[0].id in ("ACCOUNT", "API", "WORKSPACE") for key in node.value.keys]
+        self.assertEqual(sorted(n for n in set(names) if names.count(n) > 1), [])
+
     def test_every_method_declares_who_may_call_it(self):
         for name, (_, _, accepted, level) in server.API.items():
             self.assertIn(level, ("any", "read", "write", "admin"), name)

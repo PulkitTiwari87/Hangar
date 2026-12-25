@@ -3,7 +3,7 @@
 
 const $ = (id) => document.getElementById(id);
 let renderCount = 0;
-let me = null; // {name, admin} while signed in
+let me = null; // {name, admin, workspace} while signed in
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -557,6 +557,44 @@ async function boardView({ repo, id }) {
 const select = (label, options, value) => h("select", { "aria-label": label },
   options.map((o) => h("option", { value: o, selected: o === value }, o)));
 
+async function packagesView({ repo }) {
+  const packages = await api("packages", { repo });
+  const remove = async (p) => {
+    if (!confirm(`Delete ${p.name} ${p.version}, with all its files?`)) return;
+    await api("delete_package", { repo, name: p.name, version: p.version }, true);
+    await render();
+  };
+  const example = `curl -u YOUR-NAME:YOUR-TOKEN -T FILE ${location.origin}/packages/${repo}/NAME/VERSION/FILENAME`;
+  return [
+    h("h1", null, "Packages"),
+    h("p", { class: "muted" }, "Files published as a name and a version. A published file never changes. Publish with an access token:"),
+    h("div", { class: "panel form" }, h("code", null, example)),
+    rows(packages.map((p) => h("div", { class: "row" },
+      h("a", { class: "grow mono", href: `/packages/${repo}/${p.name}/${p.version}/${p.filename}`, download: p.filename }, p.filename),
+      h("span", { class: "mono" }, `${p.name} ${p.version}`), h("span", { class: "muted" }, `${bytes(p.size)} · ${p.author} · ${ago(p.created)}`),
+      button("Delete", () => remove(p), "danger"))), "Nothing published yet."),
+  ];
+}
+
+// Off by default: turning it on makes these files readable without signing in.
+async function pagesPanel(repo) {
+  const site = await api("pages_settings", { repo });
+  const branch = h("input", { "aria-label": "Branch to publish", value: site.branch, placeholder: "Branch" });
+  const folder = h("input", { "aria-label": "Folder to publish", value: site.folder, placeholder: "Folder, such as docs (empty for the whole branch)" });
+  const set = async (enabled) => {
+    if (enabled && !confirm("Publish these files? Anyone who can reach this server can read them without signing in, also if the repository is private.")) return;
+    await api("set_pages", { repo, enabled, branch: branch.value.trim(), folder: folder.value.trim() }, true);
+    await render();
+  };
+  return panel(h("strong", null, "Pages"), h("div", { class: "form" },
+    h("div", { class: "muted" }, "Serve a branch as a web site. The published files are readable without signing in."),
+    !site.enabled ? null : site.url ? h("a", { class: "mono", href: site.url, target: "_blank", rel: "noopener" }, site.url)
+      : h("div", { class: "muted" }, "Nothing is served yet: this server has no address for Pages."),
+    branch, folder,
+    h("div", { class: "bar" }, button(site.enabled ? "Update" : "Publish", () => set(true)),
+      site.enabled ? button("Turn off", () => set(false), "danger") : null)));
+}
+
 async function settingsView({ repo }) {
   const access = await api("access", { repo });
   const change = async (name, extra) => { await api(name, { repo, ...extra }, true); await render(); };
@@ -568,6 +606,7 @@ async function settingsView({ repo }) {
     panel(h("strong", null, "Visibility"), h("div", { class: "form" }, visibility,
       h("div", { class: "muted" }, "Internal: every account on this server can read it. Nothing is visible without signing in."))),
     panel(h("strong", null, `Owner: ${access.owner || "none"}`), form([["owner", "Move to user or organisation"]], "Move", (v) => change("set_owner", v))),
+    await pagesPanel(repo),
     section("Collaborators", plural(access.collaborators.length, "person").replace("persons", "people")),
     rows(access.collaborators.map((c) => h("div", { class: "row" },
       h("span", { class: "grow mono" }, c.user), chip(c.role),
@@ -663,10 +702,274 @@ async function wikiEditView({ repo, page }) {
   ];
 }
 
+// The git workspace: your own folders on this computer, added from a terminal.
+async function workspacesView() {
+  const folders = await api("ws_list", {});
+  return [
+    h("h1", null, "Workspace"),
+    h("p", { class: "muted" }, "Folders on this computer. Add one from a terminal: python -m hangar workspace add FOLDER --user YOUR-NAME. Git runs a folder's own hooks as you, so add only folders you trust."),
+    rows(folders.map((f) => h("div", { class: "row" },
+      h("a", { class: "grow mono", href: link("ws", { id: f.id }) }, f.path),
+      f.error ? h("span", { class: "minus" }, f.error)
+        : [chip(f.branch || "detached"), h("span", { class: "muted" }, plural(f.changes, "change"))])),
+    "No folders added yet."),
+  ];
+}
+
+const drafts = {}; // commit messages being written, kept while the page redraws
+
+// Claude only suggests. First it shows exactly what would be sent; `use` gets the answer.
+function askClaude(label, params, use) {
+  if (!me.admin) return null;
+  const holder = h("div");
+  const start = button(label, async () => {
+    const asked = params();
+    const preview = await api("ws_ai_preview", asked, true);
+    holder.replaceChildren(h("div", { class: "panel form" },
+      h("p", null, `This is what would be sent to Claude: ${preview.content.length.toLocaleString()} characters`,
+        preview.files.length ? ` from ${plural(preview.files.length, "file")}: ${preview.files.join(", ")}.` : "."),
+      preview.skipped.length ? h("p", { class: "muted" }, `Left out: ${preview.skipped.join(", ")}`) : null,
+      h("details", null, h("summary", null, "Read all of it"), h("pre", { class: "source sent" }, preview.content)),
+      h("div", { class: "bar" },
+        button("Send to Claude", async () => {
+          const answer = await api("ws_ai", { ...asked, seen: preview.seen }, true);
+          holder.replaceChildren();
+          use(answer.text, holder);
+        }, "primary"),
+        button("Cancel", () => holder.replaceChildren()))));
+  });
+  return [h("div", null, start), holder];
+}
+
+// An answer with nowhere of its own to go: editable, to copy from.
+function answerBox(text, holder) {
+  const area = h("textarea", { class: "page", "aria-label": "Claude's suggestion" }, text);
+  holder.replaceChildren(h("div", { class: "panel form" }, h("p", { class: "muted" }, "Claude's suggestion. Check it before you use it."),
+    area, h("div", null, button("Copy", () => navigator.clipboard.writeText(area.value)))));
+}
+
+async function workspaceView({ id, file, staged, resolve, from }) {
+  const get = (name, params) => api("ws_" + name, { id, ...params });
+  const [status, branches, stashes, backups, log] = await Promise.all(
+    [get("status"), get("branches"), get("stashes"), get("backups"), get("log", from ? { ref: from } : {})]);
+  // Redraw after every action, a failed one too: it may have changed the folder half way.
+  const run = async (name, params) => {
+    try { return await api("ws_" + name, { id, ...params }, true); } finally { await render(); }
+  };
+  const ask = (question, work) => () => (confirm(question) ? work() : null);
+  const show = (path, isStaged) => link("ws", { id, file: path, staged: isStaged ? "1" : "" });
+  const fileRow = (path, letter, isStaged, names) => h("div", { class: "row" },
+    h("span", { class: "mono muted" }, letter),
+    h("a", { class: "grow mono", href: show(path, isStaged) }, path),
+    button(isStaged ? "Unstage" : "Stage", () => run(isStaged ? "unstage" : "stage", { paths: names || [path] })),
+    isStaged ? null : button("Discard", ask(`Put ${path} back as committed? What is there now is kept as a stash.`,
+      () => run("discard", { paths: [path] })), "danger"));
+  const group = (title, items, all) => items.length
+    ? [h("div", { class: "bar" }, h("h2", null, `${title} · ${items.length}`), all), rows(items, "")] : null;
+
+  const changed = [...status.unstaged.map((f) => [f.path, f.status]), ...status.untracked.map((p) => [p, "?"])];
+  const message = h("textarea", { placeholder: "Commit message", "aria-label": "Commit message", oninput: (e) => { drafts[id] = e.target.value; } }, drafts[id] || "");
+  const commit = button(`Commit ${plural(status.staged.length, "file")}`, async () => {
+    await api("ws_commit", { id, message: message.value }, true);
+    delete drafts[id];
+    location.hash = link("ws", { id });
+    await render();
+  }, "primary");
+  commit.disabled = !status.staged.length || Boolean(status.operation);
+  const suggestMessage = status.staged.length ? askClaude("Suggest a message", () => ({ id, task: "commit" }),
+    (text) => { message.value = drafts[id] = text; }) : null;
+  const question = h("input", { placeholder: "A question or an error message (optional)", "aria-label": "Question for Claude" });
+
+  const unfinished = status.operation || status.conflicts.length ? h("div", { class: "banner bar" },
+    h("span", null, status.conflicts.length
+      ? `${plural(status.conflicts.length, "file")} in conflict. Resolve each one${status.operation ? ", then continue" : ""}.`
+      : `A ${status.operation} is not finished.`),
+    status.operation === "bisect" ? h("a", { href: link("wstools", { id }) }, "Go on with it on the history page")
+      : status.operation && !status.conflicts.length ? button("Continue", () => run("finish"), "primary") : null,
+    button("Abort", ask("Give up? Whatever you resolved or staged since it started is lost.", () => run("abort", { head: status.head })), "danger")) : null;
+
+  let detail = null;
+  if (resolve && status.conflicts.includes(resolve)) {
+    const c = await get("conflict", { path: resolve });
+    const box = h("textarea", { class: "page", "aria-label": "Resolved text", spellcheck: "false" }, c.text);
+    const take = (side, label, deleted) => button(deleted ? `Delete it, as ${label} did` : `Take all of ${label}`,
+      () => run("resolve_with", { path: c.path, side }));
+    detail = [section(c.path, "conflict"), h("div", { class: "panel form" },
+      h("p", { class: "muted" }, `"ours" is ${c.ours_label}. "theirs" is ${c.theirs_label}.`),
+      c.binary ? empty("Not a text file: take one side, or resolve it in your editor.") : box,
+      h("div", { class: "bar" },
+        // Not run(): a refused save must not redraw the box and lose what was typed.
+        c.binary ? null : button("Save resolved", async () => {
+          await api("ws_resolve", { id, path: c.path, text: box.value, seen: c.seen }, true);
+          await render();
+        }, "primary"),
+        take("ours", c.ours_label, c.ours_deleted), take("theirs", c.theirs_label, c.theirs_deleted)),
+      c.binary ? null : askClaude("Suggest a resolution", () => ({ id, task: "conflict", path: c.path }),
+        (text) => { box.value = text; }))];
+  } else if (file) {
+    const shown = await get("diff", { path: file, ...(staged && { staged: "1" }) });
+    detail = [section(file, staged ? "staged" : "not staged"), shown.note ? h("div", { class: "panel" }, empty(shown.note)) : diffView(parseDiff(shown.diff))];
+  }
+
+  const deleteBranch = async (name) => {
+    try {
+      await api("ws_delete_branch", { id, name }, true);
+    } catch (error) {
+      if (!/not fully merged/.test(error.message)
+          || !confirm(`${name} has commits that are nowhere else. Delete it anyway? A backup is kept.`)) throw error;
+      await api("ws_delete_branch", { id, name, force: true }, true);
+    }
+    await render();
+  };
+  const name = h("input", { placeholder: "New branch name", "aria-label": "New branch name" });
+  const note = h("input", { placeholder: "What you are setting aside", "aria-label": "Stash message" });
+  const newToo = h("input", { type: "checkbox", checked: true });
+  const how = h("select", { "aria-label": "What a reset does with your files" },
+    h("option", { value: "mixed" }, "Reset keeps files as they are"),
+    h("option", { value: "soft" }, "Reset keeps changes staged"),
+    h("option", { value: "hard" }, "Reset puts files back (backup kept)"));
+  const of = h("select", { "aria-label": "Show commits of", onchange: (e) => { location.hash = link("ws", { id, from: e.target.value }); } },
+    h("option", { value: "" }, "Commits of this branch"),
+    branches.filter((b) => !b.current).map((b) => h("option", { value: b.name, selected: b.name === from }, `Commits of ${b.name}`)));
+  const diverged = status.ahead && status.behind;
+
+  return [
+    h("div", { class: "bar" }, h("h1", { class: "mono" }, status.path.split(/[\\/]/).pop()), chip(status.branch || "detached HEAD"),
+      status.upstream ? h("span", { class: "muted mono" }, `ahead ${status.ahead} · behind ${status.behind}`) : h("span", { class: "muted" }, "not on a remote yet"),
+      h("a", { href: link("wstools", { id }) }, "History and console"),
+      status.remote ? [button("Fetch", () => run("fetch"), "push"), button("Pull", () => run("pull")),
+        status.branch && button(`Push ${status.branch} to ${status.remote.name}`, () => run("push"), "primary")] : null),
+    h("p", { class: "muted mono" }, status.path, status.remote ? ` → ${status.remote.url}` : ""),
+    status.warning ? h("div", { class: "banner" }, status.warning) : null,
+    unfinished,
+    diverged && !unfinished ? h("div", { class: "banner bar" },
+      h("span", null, `Your branch and ${status.upstream} have both moved.`),
+      button("Merge it", () => run("merge", { name: status.upstream })),
+      button("Rebase onto it", () => run("rebase", { name: status.upstream })),
+      button("Force push", ask(`Replace ${status.upstream} with your branch? ${plural(status.behind, "commit")} that only it has will be removed from it. A copy is kept here.`,
+        () => run("push", { lease: status.upstream_head })), "danger")) : null,
+    h("div", { class: "split" },
+      h("div", null,
+        status.conflicts.length ? [h("h2", null, "Conflicts"), rows(status.conflicts.map((p) => h("div", { class: "row" },
+          h("a", { class: "grow mono", href: link("ws", { id, resolve: p }) }, p), h("span", { class: "muted" }, "resolve"))), "")] : null,
+        group("Staged for commit", status.staged.map((f) => fileRow(f.path, f.status, true, f.from ? [f.path, f.from] : null)),
+          button("Unstage all", () => run("unstage", { paths: status.staged.flatMap((f) => f.from ? [f.path, f.from] : [f.path]) }), "push")),
+        group("Changes", changed.map(([path, letter]) => fileRow(path, letter, false)),
+          button("Stage all", () => run("stage", { paths: changed.map(([path]) => path) }), "push")),
+        !status.staged.length && !changed.length && !status.conflicts.length ? h("div", { class: "panel" }, empty("Nothing to commit.")) : null,
+        h("div", { class: "panel form" }, message, h("div", null, commit), suggestMessage),
+        detail,
+        me.admin ? h("div", { class: "panel form" }, h("h2", null, "Ask Claude"), question,
+          askClaude("Explain where I am", () => ({ id, task: "explain", question: question.value }), answerBox),
+          askClaude("Draft a pull request description", () => ({ id, task: "pr" }), answerBox),
+          askClaude("Draft a README", () => ({ id, task: "readme" }), answerBox)) : null),
+      h("aside", { class: "side" },
+        h("div", { class: "panel form" }, h("h2", null, "Branches"), branches.map((b) => h("div", { class: "branch" },
+          h("span", { class: "mono" }, b.name), b.current ? chip("here") : h("span", { class: "actions" }, [
+            button("Switch", () => run("switch", { name: b.name })),
+            button("Merge", ask(`Merge ${b.name} into ${status.branch || "where you are"}?`, () => run("merge", { name: b.name }))),
+            button("Rebase", ask(`Replay ${status.branch || "your commits"} on top of ${b.name}? A backup is kept.`, () => run("rebase", { name: b.name }))),
+            button("Delete", () => deleteBranch(b.name), "danger")]))),
+          name, h("div", null, button("Create and switch", () => run("create_branch", { name: name.value.trim() })))),
+        h("div", { class: "panel form" }, h("h2", null, "Stashes"), stashes.map((s) => h("div", null, h("div", null, s.message), h("div", { class: "bar" },
+          button("Apply", () => run("stash_apply", { stash: s.id })),
+          button("Pop", () => run("stash_apply", { stash: s.id, pop: true })),
+          button("Drop", ask("Drop this stash? A backup is kept.", () => run("stash_drop", { stash: s.id })), "danger")))),
+          note, h("label", null, newToo, " include new files"),
+          h("div", null, button("Stash changes", () => run("stash", { message: note.value, untracked: newToo.checked })))),
+        h("div", { class: "panel form" }, h("h2", null, "History"), of, from ? null : how, log.slice(0, 15).map((c) => h("div", null,
+          h("div", null, c.subject), h("div", { class: "muted mono" }, `${c.sha.slice(0, 8)} · ${c.author} · ${ago(c.date)}`),
+          h("div", { class: "bar" }, from
+            ? button("Cherry-pick", () => run("cherry_pick", { commit: c.sha }))
+            : [button("Revert", ask(`Undo "${c.subject}" with a new commit?`, () => run("revert", { commit: c.sha }))),
+              c.sha === status.head ? null : button("Reset to here", ask(`Move ${status.branch || "HEAD"} back to "${c.subject}"? A backup is kept.`,
+                () => run("reset", { commit: c.sha, mode: how.value, head: status.head })), "danger")])))),
+        backups.length ? h("div", { class: "panel form" }, h("h2", null, "Backups"), backups.slice(0, 10).map((b) => h("div", null,
+          h("div", null, `${b.reason.replace("-", " ")}: ${b.subject}`),
+          button("Restore", () => run("restore_backup", { backup: b.name }))))) : null)),
+  ];
+}
+
+let consoleLast = ""; // the command in the box, kept across redraws
+
+// History tools and the read-only console for one folder.
+async function workspaceToolsView({ id, blame }) {
+  const get = (name, params) => api("ws_" + name, { id, ...params });
+  const [status, tags, reflog, bisect, worktrees, submodules] = await Promise.all(
+    ["status", "tags", "reflog", "bisect", "worktrees", "submodules"].map((name) => get(name)));
+  const run = async (name, params) => {
+    try { return await api("ws_" + name, { id, ...params }, true); } finally { await render(); }
+  };
+  const ask = (question, work) => () => (confirm(question) ? work() : null);
+  const input = (label) => h("input", { placeholder: label, "aria-label": label });
+
+  const command = h("input", { class: "mono", placeholder: "log --oneline -n20", "aria-label": "Git command", value: consoleLast });
+  const output = h("pre", { class: "source sent", hidden: true });
+  const submit = h("button", { class: "primary" }, "Run");
+  const consoleForm = h("form", { class: "panel form", onsubmit: (e) => {
+    e.preventDefault();
+    consoleLast = command.value;
+    act(submit, async () => {
+      const result = await api("ws_console", { id, command: command.value }, true);
+      output.textContent = result.output || "(no output)";
+      output.hidden = false;
+    });
+  } }, h("p", { class: "muted" }, "Commands that read: status, log, show, diff, blame, grep, branch, tag, reflog and a few more. Nothing typed here can change the folder."),
+  command, h("div", null, submit), output);
+
+  let blamed = null;
+  const file = input("File to see who changed each line");
+  file.value = blame || "";
+  if (blame) {
+    const result = await get("blame", { path: blame });
+    blamed = [h("pre", { class: "source sent" }, result.lines.map((l) =>
+      `${l.sha.slice(0, 8)} ${(l.author || "").slice(0, 14).padEnd(14)} ${String(l.number).padStart(4)}  ${l.text}\n`)),
+      result.cut ? h("p", { class: "muted" }, "Only the first lines are shown.") : null];
+  }
+
+  const tagName = input("Tag name"), tagNote = input("Message (optional)");
+  const bad = input("A commit that is broken"), good = input("An older commit that worked");
+  bad.value = status.head || "";
+
+  const bisecting = bisect.on ? [
+    h("p", null, bisect.found ? `First bad commit: ${bisect.found.slice(0, 8)} ${bisect.subject}`
+      : `Test the folder as it is now (${bisect.head.slice(0, 8)} ${bisect.subject}) and say what you find. ${bisect.left} left to rule out.`),
+    h("div", { class: "bar" }, bisect.found ? null : ["good", "bad", "skip"].map((mark) =>
+      button(mark === "skip" ? "Cannot test" : `It is ${mark}`, () => run("bisect_mark", { mark }))),
+      button("Finish bisect", () => run("bisect_reset"), "primary"))]
+    : [h("p", { class: "muted" }, "Give a broken commit and an older good one; git then picks commits for you to test until the culprit is left."),
+      bad, good, h("div", null, button("Start", () => run("bisect_start", { bad: bad.value.trim(), good: good.value.trim() })))];
+
+  return [
+    h("div", { class: "bar" }, h("h1", { class: "mono" }, status.path.split(/[\\/]/).pop()), chip(status.branch || "detached HEAD"),
+      h("a", { class: "push", href: link("ws", { id }) }, "Back to changes")),
+    h("h2", null, "Console"), consoleForm,
+    h("h2", null, "Blame"), h("form", { class: "panel form", onsubmit: (e) => {
+      e.preventDefault();
+      location.hash = link("wstools", { id, blame: file.value.trim() });
+    } }, file, h("div", null, h("button", null, "Show")), blamed),
+    h("h2", null, "Tags"), h("div", { class: "panel form" },
+      tags.map((t) => h("div", { class: "bar" }, h("span", { class: "mono" }, t.name), h("span", { class: "muted grow" }, `${t.sha.slice(0, 8)} ${t.subject}`),
+        status.remote ? button("Push", () => run("push_tag", { name: t.name })) : null,
+        button("Delete", ask(`Delete the tag ${t.name}? A backup of its commit is kept.`, () => run("delete_tag", { name: t.name })), "danger"))),
+      tagName, tagNote, h("div", null, button("Tag the current commit", () => run("create_tag", { name: tagName.value.trim(), message: tagNote.value })))),
+    h("h2", null, "Find what broke it"), h("div", { class: "panel form" }, bisecting),
+    h("h2", null, "Reflog"), h("p", { class: "muted" }, "Everywhere HEAD has been. A commit that seems lost is usually here."),
+    rows(reflog.map((e) => h("div", { class: "row" }, h("span", { class: "mono muted" }, e.sha.slice(0, 8)), h("span", { class: "grow" }, e.what),
+      e.sha === status.head ? chip("here") : button("Reset to here", ask(`Move ${status.branch || "HEAD"} to ${e.sha.slice(0, 8)}? Your files stay as they are and a backup is kept.`,
+        () => run("reset", { commit: e.sha, mode: "mixed", head: status.head })), "danger"))), "Nothing yet."),
+    h("h2", null, "Worktrees and submodules"), rows([
+      ...worktrees.map((w) => h("div", { class: "row" }, h("span", { class: "grow mono" }, w.path), chip(w.branch || "detached"))),
+      ...submodules.map((s) => h("div", { class: "row" }, h("span", { class: "grow mono" }, s.path), h("span", { class: "muted" }, `submodule, ${s.state}`)))], "None."),
+    h("p", { class: "muted" }, "Add or remove worktrees and update submodules from a terminal: hangar workspace worktree-add | worktree-remove | submodule-update."),
+  ];
+}
+
 function drawAccount() {
   $("open").hidden = !me || !me.admin; // GitHub is reached with the owner's token: administrators only
   $("account").replaceChildren(...(me ? [
     h("span", { class: "muted" }, me.name),
+    me.workspace && h("a", { href: "#workspace" }, "Workspace"),
     h("a", { href: "#orgs" }, "Organisations"),
     h("a", { href: "#tokens" }, "Tokens"),
     button("Sign out", async () => { await api("logout", {}, true); me = null; location.hash = ""; await render(); }),
@@ -675,8 +978,9 @@ function drawAccount() {
 
 const VIEWS = {
   tokens: tokensView, orgs: orgsView, org: orgView,
-  projects: projectsView, board: boardView, settings: settingsView,
+  projects: projectsView, board: boardView, settings: settingsView, packages: packagesView,
   forks: forksView, wiki: wikiView, wikiedit: wikiEditView,
+  workspace: workspacesView, ws: workspaceView, wstools: workspaceToolsView,
   repos: reposView, code: codeView, commits: commitsView, commit: commitView, list: listView, item: itemView,
   search: searchView, branches: branchesView, compare: compareView, runs: runsView, run: runView, releases: releasesView,
 };
@@ -700,6 +1004,7 @@ function drawTabs(view, params) {
     ...(repo.includes("/") ? [] : [
       ["wiki", "Wiki", link("wiki", { repo })],
       ["projects", "Projects", link("projects", { repo })],
+      ["packages", "Packages", link("packages", { repo })],
       ["settings", "Settings", link("settings", { repo })],
     ]),
   ].map(([key, label, href]) => h("a", { href, "aria-current": key === active && "page" }, label)));

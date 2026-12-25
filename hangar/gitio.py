@@ -7,6 +7,7 @@ from pathlib import Path
 
 MAX_BLOB = 1_000_000
 MAX_DIFF = 600_000
+TIMEOUT = 600  # seconds; no request should hold a thread for longer
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 _RESERVED = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.IGNORECASE)
@@ -43,12 +44,16 @@ def check_path(path):
 
 def run(git_dir, *args, env=None, ok=(0,), input=None):
     """Run git and return (returncode, stdout bytes)."""
-    proc = subprocess.run(
-        ["git", "--git-dir", str(git_dir), "-c", "core.quotepath=false", *args],
-        capture_output=True,
-        input=input,
-        env={**os.environ, **env} if env else None,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "--git-dir", str(git_dir), "-c", "core.quotepath=false", *args],
+            capture_output=True,
+            input=input,
+            env={**os.environ, **env} if env else None,
+            timeout=TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise HangarError("git took too long and was stopped", 504) from None
     if proc.returncode not in ok:
         lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         raise HangarError(lines[-1] if lines else "git failed")

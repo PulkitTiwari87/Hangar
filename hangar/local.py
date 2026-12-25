@@ -11,8 +11,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import access, actions, gitio, projects, stack
+from . import access, actions, gitio, packages, pages, projects, stack, workspace
 from .gitio import HangarError
+from .packages import Packages
+from .pages import Pages
 from .projects import Projects
 from .wiki import Wiki
 
@@ -56,7 +58,7 @@ def required(value, what):
     return value.strip()
 
 
-class LocalForge(Projects, Wiki):
+class LocalForge(Projects, Wiki, Packages, Pages):
     actor = None  # the logged-in user on the server; the CLI signs with your git identity
 
     def as_user(self, name):
@@ -70,7 +72,10 @@ class LocalForge(Projects, Wiki):
         self.repos = self.home / "repos"
         self.repos.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
-            db.executescript(SCHEMA + access.SCHEMA + projects.SCHEMA)
+            db.executescript(SCHEMA + access.SCHEMA + projects.SCHEMA + workspace.SCHEMA
+                             + packages.SCHEMA + pages.SCHEMA)
+        megabytes = int(os.environ.get("HANGAR_MAX_PACKAGE_MB") or packages.MAX_PACKAGE_MB)
+        self.max_package = megabytes * 1024 * 1024
 
     @contextlib.contextmanager
     def _db(self, write=False):
@@ -132,13 +137,15 @@ class LocalForge(Projects, Wiki):
         with self._db(write=True) as db:
             db.execute("DELETE FROM cards WHERE project_id IN (SELECT id FROM projects WHERE repo=?)",
                        (name,))
-            for table in ("projects", "items", "comments", "runs", "releases", "collaborators", "stars"):
+            for table in ("projects", "items", "comments", "runs", "releases", "collaborators",
+                          "stars", "pages"):
                 db.execute(f"DELETE FROM {table} WHERE repo=?", (name,))
             db.execute("DELETE FROM repos WHERE name=?", (name,))
             db.execute("DELETE FROM forks WHERE repo=? OR parent=?", (name, name))
             db.execute("DELETE FROM pr_forks WHERE repo=?", (name,))
             # The row stays: without it such a pull request would look like a local branch.
             db.execute("UPDATE pr_forks SET head_repo=NULL WHERE head_repo=?", (name,))
+        self._remove_packages("repo=?", (name,))
 
     def get_repo(self, repo):
         directory = self.path(repo)

@@ -5,12 +5,14 @@ import getpass
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from . import __version__, forge_for
 from .gitio import HangarError
+from .local import git_config
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
@@ -64,7 +66,25 @@ def emit(args, result, render):
 
 def cmd_serve(args):
     from .server import serve
-    serve(args.port)
+    serve(args.port, args.url or os.environ.get("HANGAR_URL"),
+          args.pages_url or os.environ.get("HANGAR_PAGES_URL"))
+
+
+def _home():
+    return Path(os.environ.get("HANGAR_HOME") or Path.home() / ".hangar")
+
+
+def cmd_backup(args):
+    from . import backup
+    if args.command == "backup":
+        if not (_home() / "hangar.db").is_file():
+            raise HangarError(f"there is nothing to back up in {_home()}")
+        count = backup.backup(_home(), args.directory)
+        print(f"Backed up {count} repositories to {args.directory}, and checked the copy.\n"
+              "It holds private code and password hashes: keep it as safe as the server.")
+    else:
+        count = backup.restore(args.directory, _home())
+        print(f"Restored {count} repositories into {_home()}.")
 
 
 def _auth():
@@ -197,6 +217,195 @@ def cmd_project(args):
     emit(args, project, render)
 
 
+def _show_status(status):
+    branch = status["branch"] or "no branch (detached HEAD)"
+    moved = f"  ahead {status['ahead']}, behind {status['behind']}" if status["upstream"] else ""
+    print(f"On {clean(branch)}{moved}")
+    if status["operation"]:
+        print(f"A {status['operation']} is not finished.")
+    if status["warning"]:
+        print(status["warning"])
+    groups = (("To be committed", [(f["status"], f["path"]) for f in status["staged"]]),
+              ("Changed, not staged", [(f["status"], f["path"]) for f in status["unstaged"]]),
+              ("Untracked", [("?", path) for path in status["untracked"]]),
+              ("Conflicts", [("!", path) for path in status["conflicts"]]))
+    for title, files in groups:
+        if files:
+            print(f"\n{title}:")
+            for letter, path in files:
+                print(f"  {letter} {clean(path)}")
+    if not any(files for _, files in groups):
+        print("Nothing to commit.")
+
+
+def cmd_workspace(args):
+    from . import workspace
+    action = args.action
+    if action == "clone":
+        target = args.directory or args.url.rstrip("/").split("/")[-1].removesuffix(".git")
+        workspace.clone(args.url, target, interactive=True)
+        return print(f"Cloned. To use it in the web GUI: hangar workspace add {target} --user NAME")
+    registry = workspace.Workspaces(_auth())
+    if action == "add":
+        added = registry.add(args.path, args.user)
+        return print(f"Added {added['path']} for {args.user}.\nGit runs that folder's hooks and "
+                     "filters as you, so only add folders you trust.")
+    if action == "list":
+        entries = [w for w in registry.list() if not args.user or w["user"] == args.user]
+        return emit(args, entries, lambda es: print("\n".join(
+            f"{w['id']}  {clean(w['user'])}  {clean(w['path'])}" for w in es) or "No folders added."))
+    if action == "remove":
+        registry.remove(args.id)
+        return print("Removed. The folder itself is not touched.")
+
+    folder = workspace.Folder(workspace.find_root(args.path), hosted=registry.forge.repos,
+                              interactive=True)
+
+    def inside(name):  # given relative to --path, wanted relative to the top of the working copy
+        parent, leaf = os.path.split(os.path.abspath(os.path.join(args.path, name)))
+        full = os.path.join(os.path.realpath(parent), leaf)  # a link is staged, not its target
+        try:
+            return os.path.relpath(full, os.path.realpath(folder.root)).replace(os.sep, "/")
+        except ValueError:  # another drive
+            raise HangarError(f"{name} is not in this working copy") from None
+
+    def commit_of(name):  # a branch, tag, HEAD~2 or id, as the id the operation wants
+        return folder._text("rev-parse", "--verify", "--end-of-options", f"{name}^{{commit}}")
+
+    if action == "status":
+        emit(args, folder.status(), _show_status)
+    elif action == "diff":
+        result = folder.diff(inside(args.file), args.staged)
+        emit(args, result, lambda r: (show_diff(r["diff"]), r["note"] and print(r["note"])))
+    elif action in ("stage", "unstage"):
+        emit(args, getattr(folder, action)([inside(f) for f in args.files]), _show_status)
+    elif action == "commit":
+        folder.commit(args.message)
+    elif action == "log":
+        emit(args, folder.log(), lambda cs: table(
+            [{**c, "sha": c["sha"][:10], "date": c["date"][:10]} for c in cs],
+            "sha", "date", "author", "subject"))
+    elif action == "branches":
+        emit(args, folder.branches(), lambda bs: table(
+            [{**b, "name": ("* " if b["current"] else "  ") + b["name"]} for b in bs],
+            "name", "upstream", "track"))
+    elif action == "stash":
+        folder.stash(args.message, args.untracked)
+    elif action == "stashes":
+        emit(args, folder.stashes(), lambda ss: print("\n".join(
+            f"{s['id'][:10]}  {s['date'][:10]}  {clean(s['message'])}" for s in ss) or "No stashes."))
+    elif action == "unstash":
+        emit(args, folder.stash_apply(args.id, pop=not args.keep), _show_status)
+    elif action == "drop-stash":
+        folder.stash_drop(args.id)
+        print("Dropped. `hangar workspace backups` can bring it back.")
+    elif action == "discard":
+        emit(args, folder.discard([inside(f) for f in args.files]), _show_status)
+        print("\nWhat was there is kept: see `hangar workspace stashes`.")
+    elif action in ("merge", "rebase"):
+        emit(args, getattr(folder, action)(args.name), _show_status)
+    elif action in ("cherry-pick", "revert"):
+        emit(args, getattr(folder, action.replace("-", "_"))(commit_of(args.commit)), _show_status)
+    elif action == "reset":
+        emit(args, folder.reset(commit_of(args.commit), args.mode, folder.status()["head"]),
+             _show_status)
+    elif action == "continue":
+        emit(args, folder.finish(), _show_status)
+    elif action == "abort":
+        emit(args, folder.abort(folder.status()["head"]), _show_status)
+    elif action == "resolve":
+        emit(args, folder.resolve_with(inside(args.file), args.side), _show_status)
+    elif action == "backups":
+        emit(args, folder.backups(), lambda bs: print("\n".join(
+            f"{b['name']}  {b['kind']}  {b['reason']}  {clean(b['subject'])}" for b in bs)
+            or "No backups."))
+    elif action == "restore":
+        restored = folder.restore_backup(args.backup)["restored"]
+        print(f"Restored as branch {restored}." if restored else "Restored into your files.")
+    elif action == "ai":
+        from . import assist
+        path = inside(args.file) if args.file else None
+        shown = assist.gather(folder, args.task, path, args.question)
+        print(f"To be sent to Claude: {len(shown['content'])} characters")
+        for name in shown["files"]:
+            print(f"  {clean(name)}")
+        if shown["skipped"]:
+            print("Left out: " + clean(", ".join(shown["skipped"])))
+        if args.show:
+            print(clean(shown["content"]))
+        if not args.yes and input("Send it? [y/N] ").strip().lower() != "y":
+            return print("Nothing was sent.")
+        answer = assist.suggest(folder, args.task, path, args.question, seen=shown["seen"])
+        print("\n" + clean(answer["text"]))
+    elif action == "blame":
+        emit(args, folder.blame(inside(args.file)), lambda b: print("\n".join(
+            f"{line['sha'][:8]} {clean(line['author'])[:16]:16} {line['number']:>5}  "
+            f"{clean(line['text'])}" for line in b["lines"])))
+    elif action == "reflog":
+        emit(args, folder.reflog(), lambda es: print("\n".join(
+            f"{e['sha'][:10]}  {e['name']}  {clean(e['what'])}" for e in es) or "Nothing yet."))
+    elif action == "tags":
+        emit(args, folder.tags(), lambda ts: print("\n".join(
+            f"{clean(t['name'])}  {t['sha'][:10]}  {clean(t['subject'])}" for t in ts) or "No tags."))
+    elif action == "tag":
+        folder.create_tag(args.name, args.message, args.at and commit_of(args.at))
+    elif action == "delete-tag":
+        folder.delete_tag(args.name)
+        print(f"Deleted {args.name}; `hangar workspace backups` keeps its commit.")
+    elif action == "push-tag":
+        folder.push_tag(args.name)
+    elif action == "bisect":
+        if args.step == "start":
+            if len(args.commits) != 2:
+                raise HangarError("usage: bisect start BAD GOOD")
+            state = folder.bisect_start(*(commit_of(c) for c in args.commits))
+        elif args.step == "status":
+            state = folder.bisect()
+        elif args.step == "reset":
+            state = folder.bisect_reset()
+        else:
+            state = folder.bisect_mark(args.step)
+
+        def show(state):
+            if not state["on"]:
+                print("No bisect is running.")
+            elif state["found"]:
+                print(f"{state['found'][:10]} is the first bad commit: {clean(state['subject'])}")
+            else:
+                print(f"Test this one: {state['head'][:10]} {clean(state['subject'])} "
+                      f"({state['left']} left to rule out)")
+        emit(args, state, show)
+    elif action == "worktrees":
+        emit(args, folder.worktrees(), lambda ws: print("\n".join(
+            f"{clean(w['path'])}  {clean(w['branch'] or 'detached')}" for w in ws)))
+    elif action == "worktree-add":
+        print("Added " + folder.worktree_add(args.directory, args.branch_name))
+    elif action == "worktree-remove":
+        folder.worktree_remove(args.directory)
+    elif action == "submodules":
+        emit(args, folder.submodules(), lambda ss: print("\n".join(
+            f"{clean(s['path'])}  {s['sha'][:10]}  {s['state']}" for s in ss) or "No submodules."))
+    elif action == "submodule-update":
+        folder.submodule_update()
+    elif action == "branch":
+        folder.create_branch(args.name)
+    elif action == "switch":
+        folder.switch(args.name)
+    elif action == "delete-branch":
+        folder.delete_branch(args.name, args.force)
+        print(f"Deleted {args.name}.")
+    else:
+        if action != "push":
+            return getattr(folder, action)()
+        status = folder.status()
+        if status["remote"]:
+            print(f"Pushing {clean(status['branch'])} to {clean(status['remote']['name'])} "
+                  f"({clean(status['remote']['url'])})")
+        if args.force_with_lease and not status["upstream_head"]:
+            raise HangarError("nothing to force over: fetch first")
+        folder.push(lease=status["upstream_head"] if args.force_with_lease else None)
+
+
 def cmd_wiki(args):
     if "/" in args.repo:
         raise HangarError("wikis work for hosted repositories only")
@@ -260,9 +469,15 @@ def cmd_repo(args):
             "k", "v"))
     else:  # clone
         source = forge_for(args.name).get_repo(args.name)
-        target = [args.directory] if args.directory else [args.name.split("/")[-1]]
+        target = args.directory or args.name.split("/")[-1]
         url = source.get("path") or source["clone_url"]
-        return subprocess.run(["git", "clone", "--", url, *target]).returncode
+        code = subprocess.run(["git", "clone", "--", url, target]).returncode
+        if not code and source.get("path"):
+            # Pushes must go through the server, or they skip permissions and Actions.
+            address = f"http://127.0.0.1:{args.port}/{args.name}.git"
+            subprocess.run(["git", "-C", target, "remote", "set-url", "origin", address], check=True)
+            print(f"origin is {address} (with `hangar serve` running)")
+        return code
 
 
 def cmd_browse(args):
@@ -391,6 +606,52 @@ def cmd_compare(args):
     emit(args, forge_for(args.repo).compare(args.repo, args.base, args.head), render)
 
 
+def cmd_package(args):
+    if "/" in args.repo:
+        raise HangarError("packages work for hosted repositories only")
+    forge, action = forge_for(args.repo), args.action
+    if action == "list":
+        return emit(args, forge.list_packages(args.repo),
+                    lambda ps: table(ps, "name", "version", "filename", "size", "author"))
+    if action == "publish":
+        source = Path(args.file)
+        with source.open("rb") as stream:
+            author = git_config("user.name", "cli")
+            done = forge.publish_package(args.repo, args.name, args.version, source.name, stream,
+                                         source.stat().st_size, author)
+        return print(f"Published {done['filename']}  sha256 {done['sha256']}")
+    if action == "delete":
+        forge.delete_package(args.repo, args.name, args.version)
+        return print(f"Deleted {args.name} {args.version}.")
+    file, _, _ = forge.package_file(args.repo, args.name, args.version, args.file)
+    target = Path(args.output or args.file)
+    if target.exists():
+        raise HangarError(f"{target} already exists")
+    with file.open("rb") as source, target.open("xb") as out:  # never over an existing file
+        shutil.copyfileobj(source, out)
+    print(f"Saved {target}")
+
+
+def cmd_pages(args):
+    if "/" in args.repo:
+        raise HangarError("pages work for hosted repositories only")
+    forge = forge_for(args.repo)
+    if args.action == "enable":
+        settings = forge.set_pages(args.repo, True, args.branch, args.folder)
+    elif args.action == "disable":
+        settings = forge.set_pages(args.repo, False)
+    else:
+        settings = forge.pages_settings(args.repo)
+
+    def show(s):
+        if not s["enabled"]:
+            return print("Pages is off.")
+        print(f"Pages is on: branch {s['branch']}, folder /{s['folder']}")
+        print(f"http://{s['site']}.localhost:{args.port}/  (with `hangar serve` running)")
+        print("Anyone who can reach the server can read it without signing in.")
+    emit(args, settings, show)
+
+
 def cmd_release(args):
     forge = forge_for(args.repo)
     if args.action == "create":
@@ -412,12 +673,18 @@ def build_parser():
         for flags, options in arguments:
             p.add_argument(*flags, **options)
         p.set_defaults(func=func, **defaults)
+        return p
 
     def arg(*flags, **options):
         return flags, options
 
     add(commands, "serve", cmd_serve, "start the web GUI and git server",
-        arg("--port", type=int, default=8470))
+        arg("--port", type=int, default=8470),
+        arg("--url", help="the public https address, when a proxy is in front"),
+        arg("--pages-url", help="a separate domain for Pages, with --url"))
+    add(commands, "backup", cmd_backup, "copy everything into an empty folder", arg("directory"))
+    add(commands, "restore", cmd_backup, "put a backup into an empty HANGAR_HOME",
+        arg("directory"))
 
     user = commands.add_parser("user", help="accounts for the server").add_subparsers(
         dest="action", required=True)
@@ -485,10 +752,86 @@ def build_parser():
     add(wiki, "save", cmd_wiki, "write a page from --body, --file or standard input",
         repo_name, page, arg("--body"), arg("--file"))
     add(wiki, "delete", cmd_wiki, "delete a page", repo_name, page)
+
+    work = commands.add_parser("workspace", help="git on folders of your own").add_subparsers(
+        dest="action", required=True)
+    here = arg("--path", default=".", help="the working copy (default: the current folder)")
+    add(work, "add", cmd_workspace, "let an account use a folder in the web GUI",
+        arg("path", nargs="?", default="."), arg("--user", required=True))
+    add(work, "list", cmd_workspace, "folders that have been added", arg("--user"))
+    add(work, "remove", cmd_workspace, "forget a folder", arg("id", type=int))
+    add(work, "clone", cmd_workspace, "clone any git address", arg("url"), arg("directory", nargs="?"))
+    add(work, "status", cmd_workspace, "what has changed", here)
+    add(work, "diff", cmd_workspace, "show one file's changes", arg("file"),
+        arg("--staged", action="store_true"), here)
+    add(work, "stage", cmd_workspace, "put files in the next commit", arg("files", nargs="+"), here)
+    add(work, "unstage", cmd_workspace, "take files out of it", arg("files", nargs="+"), here)
+    add(work, "commit", cmd_workspace, "commit what is staged", arg("-m", "--message", required=True),
+        here)
+    add(work, "log", cmd_workspace, "recent commits", here)
+    add(work, "branches", cmd_workspace, "list branches", here)
+    add(work, "branch", cmd_workspace, "create a branch and switch to it", arg("name"), here)
+    add(work, "switch", cmd_workspace, "switch branch", arg("name"), here)
+    add(work, "delete-branch", cmd_workspace, "delete a merged branch", arg("name"),
+        arg("--force", action="store_true", help="even if unmerged; a backup is kept"), here)
+    add(work, "fetch", cmd_workspace, "see what the remote has", here)
+    add(work, "pull", cmd_workspace, "move forward to the remote (never merges)", here)
+    add(work, "push", cmd_workspace, "send this branch", here,
+        arg("--force-with-lease", action="store_true",
+            help="replace the remote branch, if it is still what you last fetched"))
+    add(work, "stash", cmd_workspace, "set changes aside", arg("-m", "--message", default=""),
+        arg("-u", "--untracked", action="store_true"), here)
+    add(work, "stashes", cmd_workspace, "list what was set aside", here)
+    add(work, "unstash", cmd_workspace, "bring a stash back", arg("id"),
+        arg("--keep", action="store_true", help="leave it in the list too"), here)
+    add(work, "drop-stash", cmd_workspace, "remove a stash; a backup is kept", arg("id"), here)
+    add(work, "discard", cmd_workspace, "put files back as committed, keeping a stash",
+        arg("files", nargs="+"), here)
+    add(work, "merge", cmd_workspace, "merge a branch into this one", arg("name"), here)
+    add(work, "rebase", cmd_workspace, "replay this branch onto another", arg("name"), here)
+    add(work, "cherry-pick", cmd_workspace, "copy one commit here", arg("commit"), here)
+    add(work, "revert", cmd_workspace, "undo one commit with a new one", arg("commit"), here)
+    reset = add(work, "reset", cmd_workspace, "move this branch to a commit; a backup is kept",
+                arg("commit"), here)
+    how = reset.add_mutually_exclusive_group()
+    for mode in ("soft", "hard"):
+        how.add_argument(f"--{mode}", action="store_const", const=mode, dest="mode")
+    reset.set_defaults(mode="mixed")
+    add(work, "continue", cmd_workspace, "carry on once conflicts are resolved", here)
+    add(work, "abort", cmd_workspace, "give up a merge, rebase, cherry-pick or revert", here)
+    resolve = add(work, "resolve", cmd_workspace, "take one side of a conflicted file", arg("file"),
+                  here)
+    side = resolve.add_mutually_exclusive_group(required=True)
+    for name in ("ours", "theirs"):
+        side.add_argument(f"--{name}", action="store_const", const=name, dest="side")
+    add(work, "blame", cmd_workspace, "who last changed each line", arg("file"), here)
+    add(work, "reflog", cmd_workspace, "where HEAD has been", here)
+    add(work, "tags", cmd_workspace, "list tags", here)
+    add(work, "tag", cmd_workspace, "create a tag", arg("name"), arg("-m", "--message", default=""),
+        arg("--at", help="the commit to tag (default: HEAD)"), here)
+    add(work, "delete-tag", cmd_workspace, "delete a tag; a backup is kept", arg("name"), here)
+    add(work, "push-tag", cmd_workspace, "send a tag to the remote", arg("name"), here)
+    add(work, "bisect", cmd_workspace, "find the commit that broke something",
+        arg("step", choices=["start", "good", "bad", "skip", "status", "reset"]),
+        arg("commits", nargs="*", help="for start: BAD GOOD"), here)
+    add(work, "worktrees", cmd_workspace, "list working copies of this repository", here)
+    add(work, "worktree-add", cmd_workspace, "add another working copy", arg("directory"),
+        arg("branch_name", metavar="BRANCH"), here)
+    add(work, "worktree-remove", cmd_workspace, "remove one without changes", arg("directory"), here)
+    add(work, "submodules", cmd_workspace, "list submodules", here)
+    add(work, "submodule-update", cmd_workspace, "fetch the submodules' commits", here)
+    add(work, "ai", cmd_workspace, "ask Claude; it only suggests",
+        arg("task", choices=["commit", "explain", "conflict", "readme", "pr"]),
+        arg("file", nargs="?", help="the conflicted file, for `conflict`"),
+        arg("--question", default=""), arg("--show", action="store_true", help="print what is sent"),
+        arg("--yes", action="store_true", help="send without asking"), here)
+    add(work, "backups", cmd_workspace, "copies kept before risky changes", here)
+    add(work, "restore", cmd_workspace, "bring a backup back", arg("backup"), here)
     add(repo, "list", cmd_repo, "list repositories",
         arg("--github", action="store_true", help="your GitHub repositories"))
     add(repo, "view", cmd_repo, "show one repository", arg("name"))
-    add(repo, "clone", cmd_repo, "clone a repository", arg("name"), arg("directory", nargs="?"))
+    add(repo, "clone", cmd_repo, "clone a repository", arg("name"), arg("directory", nargs="?"),
+        arg("--port", type=int, default=8470, help="where the server listens"))
     add(repo, "fork", cmd_repo, "copy a hosted repository under a new name",
         arg("name"), arg("new_name"), arg("--owner", help="user or organisation that owns the copy"))
 
@@ -520,6 +863,21 @@ def build_parser():
     add(release, "list", cmd_release, "list releases and tags", repo_arg)
     add(release, "create", cmd_release, "publish a release", repo_arg, arg("tag"),
         arg("-t", "--title", default=""), arg("-n", "--notes", default=""), arg("--ref"))
+    package = commands.add_parser("package", help="published files").add_subparsers(
+        dest="action", required=True)
+    add(package, "list", cmd_package, "list packages", repo_arg)
+    add(package, "publish", cmd_package, "publish a file as a name and version", repo_arg,
+        arg("name"), arg("version"), arg("file"))
+    add(package, "download", cmd_package, "download one file", repo_arg, arg("name"),
+        arg("version"), arg("file"), arg("-o", "--output"))
+    add(package, "delete", cmd_package, "delete a version", repo_arg, arg("name"), arg("version"))
+    pages = commands.add_parser("pages", help="serve a branch as a web site").add_subparsers(
+        dest="action", required=True)
+    add(pages, "enable", cmd_pages, "turn it on: the files become public", repo_arg,
+        arg("--branch", default="main"), arg("--folder", default=""),
+        arg("--port", type=int, default=8470))
+    for name, text in (("disable", "turn it off"), ("status", "show the address")):
+        add(pages, name, cmd_pages, text, repo_arg, arg("--port", type=int, default=8470))
     for kind, label in (("pr", "pull requests"), ("issue", "issues")):
         sub = commands.add_parser(kind, help=label).add_subparsers(dest="action", required=True)
         states = ["open", "closed", "all"] + (["merged"] if kind == "pr" else [])

@@ -268,8 +268,10 @@
         <div class="card spot third rise-in"><h3>Actions at home</h3><p>Runs the run steps in .github/workflows, each job in a Docker container. Off until you turn it on.</p><div class="art checks" aria-hidden="true"><span><i></i>checkout</span><span><i></i>test</span></div></div>
         <div class="card spot third rise-in" style="--d:.08s"><h3>Find it fast</h3><p>Code search, compare, tags, releases and each repository's tech stack.</p><div class="art" aria-hidden="true"><span class="type">&gt; <b>def fetch(url</b></span></div></div>
         <div class="card spot third rise-in" style="--d:.16s"><h3>GitHub too</h3><p>Type owner/name to use the same screens on github.com.</p><div class="art orbit" aria-hidden="true"><b></b><u></u><u></u><u></u></div></div>
-        <div class="card spot wide rise-in"><h3>Claude, on request</h3><p>Summarize or review a pull request. Only then is its diff sent to Anthropic, using your own account.</p><div class="art" aria-hidden="true"><span class="shine">Reading the diff, checking the retry loop…</span></div></div>
+        <div class="card spot wide rise-in"><h3>Claude, on request</h3><p>Pull request reviews, commit messages and conflict suggestions. Nothing is sent to Anthropic until you press the button, with your own account.</p><div class="art" aria-hidden="true"><span class="shine">Reading the diff, checking the retry loop…</span></div></div>
         <div class="card spot slim rise-in" style="--d:.08s"><h3>Two ways in</h3><p>Everything from the hangar command, or from the web GUI in your browser.</p><div class="art" aria-hidden="true"><code>hangar pr list demo-service</code><code>http://127.0.0.1:8470</code></div></div>
+        <div class="card spot wide rise-in"><h3>Your own folders too</h3><p>Commit, branch, stash, merge, rebase and fix conflicts in any working copy. Risky steps keep a copy you can restore.</p><div class="art" aria-hidden="true"><code>hangar workspace status</code><code>hangar workspace backups</code></div></div>
+        <div class="card spot slim rise-in" style="--d:.08s"><h3>Packages and Pages</h3><p>Publish versioned files, or serve a branch as a web site.</p><div class="art" aria-hidden="true"><code>hangar pages enable my-project</code></div></div>
       </div>
     </section>
 
@@ -279,20 +281,21 @@
         <button type="button" class="btn" role="tab" aria-selected="true" data-shot="gui-pull-request" data-alt="Hangar pull request page with review comment, changed lines, merge button and check results">Pull request</button>
         <button type="button" class="btn" role="tab" aria-selected="false" data-shot="gui-code" data-alt="Hangar code page with file list, tech stack and rendered README">Code</button>
         <button type="button" class="btn" role="tab" aria-selected="false" data-shot="gui-actions" data-alt="Hangar Actions page showing one workflow run and its log">Actions</button>
+        <button type="button" class="btn" role="tab" aria-selected="false" data-shot="gui-workspace" data-alt="Hangar workspace page with staged and unstaged files, a diff, branches and a stash">Workspace</button>
       </div>
       <div class="stage"><div class="frame" id="frame"><img id="shot" src="assets/gui-pull-request.png" width="1280" height="900" alt="Hangar pull request page with review comment, changed lines, merge button and check results"></div></div>
     </section>
 
     <section>
       <h2 class="rise-in">Very little inside</h2>
-      <div class="stripe" role="img" aria-label="Python 77.2%, JavaScript 17.6%, CSS 4.8%, HTML 0.5%">
-        <span style="width:77.1%;background:var(--c1)"></span><span style="width:17.6%;background:var(--c2)"></span><span style="width:4.8%;background:var(--c3)"></span><span style="width:.5%;background:var(--muted)"></span>
+      <div class="stripe" role="img" aria-label="Python 85.3%, JavaScript 12.8%, CSS 1.8%, HTML 0.2%">
+        <span style="width:85.2%;background:var(--c1)"></span><span style="width:12.8%;background:var(--c2)"></span><span style="width:1.8%;background:var(--c3)"></span><span style="width:.2%;background:var(--muted)"></span>
       </div>
       <div class="nums">
-        <div><b data-count="77.2">77.2%</b>Python</div>
-        <div><b data-count="17.6">17.6%</b>JavaScript</div>
-        <div><b data-count="4.8">4.8%</b>CSS</div>
-        <div><b data-count="0.5">0.5%</b>HTML</div>
+        <div><b data-count="85.3">85.3%</b>Python</div>
+        <div><b data-count="12.8">12.8%</b>JavaScript</div>
+        <div><b data-count="1.8">1.8%</b>CSS</div>
+        <div><b data-count="0.2">0.2%</b>HTML</div>
       </div>
       <div class="parts">
         <p class="rise-in"><strong>Server and CLI</strong> Python standard library only.</p>
@@ -319,10 +322,10 @@ hangar serve</code></pre></div></div>
     <section id="faq">
       <h2 class="rise-in">Straight answers</h2>
       <div class="faq">
-        <div class="card spot rise-in"><h3>Can my team log in?</h3><p>Yes: accounts, organisations and a role on each repository. Hangar still listens on your machine only, so they cannot reach it from their own computers yet.</p></div>
+        <div class="card spot rise-in"><h3>Can my team log in?</h3><p>Yes: accounts, organisations and a role on each repository. On its own, Hangar listens on your machine only. To let them in from theirs, put a proxy with HTTPS in front; the guide is in docs/deploy.md, and that setup has not yet been tried on a real domain.</p></div>
         <div class="card spot rise-in" style="--d:.08s"><h3>Are Actions safe?</h3><p>Each job runs in a Docker container with no network, none of your files and none of your tokens. A container is not a perfect wall, so Actions are off until you turn them on.</p></div>
-        <div class="card spot rise-in"><h3>Is this all of GitHub?</h3><p>No. There are forks, wikis, stars, projects and organisations, but no packages or Pages yet.</p></div>
-        <div class="card spot rise-in" style="--d:.08s"><h3>Where is my code?</h3><p>In the .hangar folder in your home directory: bare git repositories and one database file.</p></div>
+        <div class="card spot rise-in"><h3>Is this all of GitHub?</h3><p>No. Forks, wikis, stars, projects, organisations, packages and Pages are here. Notifications, comments on diff lines, branch protection, webhooks and SSH are not.</p></div>
+        <div class="card spot rise-in" style="--d:.08s"><h3>Where is my code?</h3><p>In the .hangar folder in your home directory: bare git repositories, package files and one database. <code>hangar backup</code> copies all of it.</p></div>
       </div>
     </section>
   </div>

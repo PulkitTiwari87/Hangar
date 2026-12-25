@@ -68,7 +68,8 @@ class Rules(Repo):
         self.enable()
         marker = self.root / "ran-on-the-host"
         self.push_workflow(commands=(f"touch '{marker.as_posix()}'",))
-        with mock.patch("hangar.actions.shutil.which", return_value=None):  # not installed
+        missing = actions.Unsupported("Actions need Docker, which was not found.")
+        with mock.patch("hangar.actions._program", side_effect=missing):  # not installed
             [run] = self.run_all()
         self.assertEqual(run["status"], "failure")
         self.assertIn("Docker", run["log"])
@@ -150,7 +151,11 @@ class Rules(Repo):
         self.assertRaises(actions.Unsupported, actions._plain, int("f" * 6000, 16), "name")
 
     def test_docker_has_to_be_found_by_a_full_path(self):
-        with mock.patch("hangar.actions.shutil.which", return_value=".\\docker.EXE"):
+        (self.root / ("docker.exe" if os.name == "nt" else "docker")).write_bytes(b"")
+        previous = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([".", ""])}):
             self.assertRaisesRegex(actions.Unsupported, "Docker", actions._program)
 
     @unittest.skipUnless(os.name == "nt", "only Windows looks for programs in the current folder")
@@ -167,8 +172,11 @@ class Rules(Repo):
         code, out = self.cli("log", "demo")  # would run the stand-in git
         self.assertEqual(code, 0, out)
         self.assertIn("first", out)
-        found = shutil.which("docker")
-        self.assertNotEqual(os.path.dirname(os.path.abspath(found or "")), str(checkout))
+        try:
+            found = actions._program()
+        except actions.Unsupported:
+            found = None  # no real Docker on this machine
+        self.assertNotEqual(found and os.path.dirname(found), str(checkout))
 
     def test_web_api_cannot_enable_actions(self):
         status, _ = self.request("/api/set_actions", {"repo": "demo", "enabled": True})

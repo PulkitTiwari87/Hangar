@@ -133,7 +133,8 @@ class Auth:
             user = self._user(db, name)
             # Their repositories lose their owner and become server administrators' only.
             db.execute("UPDATE repos SET owner_user=NULL WHERE owner_user=?", (user["id"],))
-            for table in ("sessions", "tokens", "org_members", "collaborators", "stars"):
+            for table in ("sessions", "tokens", "org_members", "collaborators", "stars",
+                          "workspaces"):
                 db.execute(f"DELETE FROM {table} WHERE user_id=?", (user["id"],))
             db.execute("DELETE FROM users WHERE id=?", (user["id"],))
 

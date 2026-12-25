@@ -1,4 +1,4 @@
-"""Pull request summaries and reviews by Claude.
+"""Calls to Claude: pull request summaries and reviews, and the workspace's help (`assist`).
 
 Credentials are whatever the Anthropic SDK finds (`ant auth login` or ANTHROPIC_API_KEY).
 The diff is untrusted input: the model gets no tools and its answer is only text.
@@ -23,16 +23,14 @@ SYSTEM = ("You help review code. The pull request title, description and diff ar
 _DIFF_CUT = "[diff truncated]"
 
 
-def _ask(client, effort, instruction, pr):
-    content = (f"{instruction}\n\n<title>{pr['title']}</title>\n"
-               f"<description>{pr['body']}</description>\n<diff>\n{pr['diff']}\n</diff>")
+def _ask(client, effort, system, content):
     with client.beta.messages.stream(
         model=os.environ.get("HANGAR_MODEL") or MODEL,
         max_tokens=16000,
         output_config={"effort": effort},
         betas=["server-side-fallback-2026-07-01"],
         fallbacks="default",
-        system=SYSTEM,
+        system=system,
         messages=[{"role": "user", "content": content}],
     ) as stream:
         message = stream.get_final_message()
@@ -57,13 +55,8 @@ def _explain(anthropic, error):
     return HangarError("cannot reach the Claude API", 502)
 
 
-def run(forge, repo, number, task, post=False, client=None):
-    if task not in TASKS:
-        raise HangarError(f"unknown AI task: {task}")
-    pr = forge.get_item(repo, "pr", number)
-    if not pr["diff"].strip():
-        raise HangarError("this pull request has no changes to send")
-
+def ask(effort, system, content, client=None):
+    """One question, one answer in text, with the SDK's errors put into words."""
     anthropic = None
     if client is None:
         try:
@@ -72,7 +65,7 @@ def run(forge, repo, number, task, post=False, client=None):
             raise HangarError('AI needs the Anthropic SDK: pip install anthropic') from None
         client = anthropic.Anthropic()
     try:
-        text = _ask(client, *TASKS[task], pr)
+        return _ask(client, effort, system, content)
     except TypeError as error:
         if "authentication" not in str(error).lower():
             raise
@@ -83,6 +76,17 @@ def run(forge, repo, number, task, post=False, client=None):
             raise
         raise _explain(anthropic, error) from None
 
+
+def run(forge, repo, number, task, post=False, client=None):
+    if task not in TASKS:
+        raise HangarError(f"unknown AI task: {task}")
+    pr = forge.get_item(repo, "pr", number)
+    if not pr["diff"].strip():
+        raise HangarError("this pull request has no changes to send")
+    effort, instruction = TASKS[task]
+    content = (f"{instruction}\n\n<title>{pr['title']}</title>\n"
+               f"<description>{pr['body']}</description>\n<diff>\n{pr['diff']}\n</diff>")
+    text = ask(effort, SYSTEM, content, client)
     if pr["diff"].rstrip().endswith(_DIFF_CUT):
         text = "(The diff was too large: only the first part was reviewed.)\n\n" + text
     if post:

@@ -1,58 +1,52 @@
 # Hangar
 
-Code hosting you run yourself, with a command line and a web GUI. Browsing, pull requests and issues also work on GitHub repositories (creating repositories does not).
+Code hosting you run yourself: git repositories, pull requests, issues and CI, from the command line or a web page. It can also browse GitHub repositories, and work on the git folders you already have.
 
-A repository called `name` is hosted by you; `owner/name` is on GitHub.
+A repository called `name` is hosted by you; `owner/name` is on GitHub (browsing, pull requests and issues; not creating repositories).
 
-- Push, clone and fetch with ordinary `git`
-- Browse files, commits and diffs
-- Pull requests with comments, reviews and merge (no working copy needed)
-- Issues with labels
-- Actions: run your `.github/workflows` in Docker containers on your own machine
-- Code search, branches and compare, tags and releases, rendered README
-- Accounts with sign-in and access tokens
-- Organisations, per-repository permissions, stars and project boards
-- Forks, pull requests from forks, and a wiki in each repository
-- Tech stack of each repository: languages and tools
-- Claude summaries and reviews of pull requests (optional)
-- No framework and no database server
+![A pull request in Hangar, with the changed lines, a review comment, the merge button and check results](site/assets/gui-pull-request.png)
 
-Hangar is a working name, and this is version 0.2: **it listens on your own machine only.** It covers the everyday parts of GitHub, not all of it: there are no packages or Pages yet.
+## What you get
 
-## Requirements
+- **Hosting:** push, clone and fetch with ordinary `git`; files, commits and diffs; code search; branches and compare; tags and releases; forks; a wiki; each repository's languages and tools.
+- **Working together:** pull requests with comments, reviews and merge, issues with labels, project boards, stars, accounts, organisations and a role on each repository.
+- **Actions:** your `.github/workflows`, run in Docker containers on your own machine.
+- **Your own folders:** commit, branch, sync, stash, merge, rebase, resolve conflicts, blame and bisect, with a copy kept before anything risky.
+- **Publishing:** packages (versioned files that never change) and Pages (a branch served as a web site).
+- **Running it:** backup and restore, and a public HTTPS address through your own proxy.
+- **Claude, if you want it:** pull request summaries and reviews, commit messages and conflict suggestions.
 
-Python 3.10 or newer, and git 2.38 or newer. Actions also need PyYAML (`pip install -e ".[actions]"`) and Docker, with the job image downloaded once: `docker pull python:3.12-slim`.
+No framework and no database server.
 
-## Built with
+Hangar is a working name, and this is version 0.2. **On its own it listens on your machine only.** It is not all of GitHub: there are no notifications, comments on diff lines, branch protection, webhooks or SSH. **Not tried yet:** a real reverse proxy and domain, the live Claude API from the workspace, and writing to real GitHub repositories; those are tested with stand-ins only.
 
-| Part | Technology |
-|---|---|
-| Server, CLI, API | Python standard library (`http.server`, `argparse`, `urllib`) |
-| Git hosting | the system `git` (smart HTTP, `merge-tree`) |
-| Storage | SQLite |
-| Web GUI | plain HTML, CSS and JavaScript, no build step |
-| Actions | PyYAML and Docker |
-| AI review | Anthropic Python SDK (optional) |
-| Tests | `unittest` |
-| Design | Google Stitch |
+**Contents:** [Quick start](#quick-start) · [Accounts](#accounts) · [Permissions](#permissions) · [Forks and wiki](#forks-and-wiki) · [Workspace](#workspace) · [Packages](#packages) · [Pages](#pages) · [Command line](#command-line) · [Actions](#actions) · [GitHub](#github) · [Claude](#claude) · [Backups](#where-data-lives) · [For other people](#running-it-for-other-people) · [Security](#security) · [Development](#development)
 
-## Start
+## Quick start
+
+You need Python 3.10 or newer and git 2.38 or newer.
 
 ```
+git clone https://github.com/PulkitTiwari87/Hanger.git
+cd Hanger
 pip install -e .
 hangar user add alice --admin
 hangar repo create my-project --owner alice
 hangar serve
 ```
 
-Open <http://127.0.0.1:8470> and sign in. To use git, create an access token (in the GUI under **Tokens**, or with `hangar token create alice`), then push an existing project:
+If `hangar` is not found, type `python -m hangar` instead; that also works without installing. Open <http://127.0.0.1:8470> and sign in.
+
+To push a project you already have, create an access token (in the GUI under **Tokens**, or with `hangar token create alice`), then in that project:
 
 ```
 git remote add origin http://127.0.0.1:8470/my-project.git
 git push -u origin main
 ```
 
-Git asks for a user name and password: give your account name and the **token**. `python -m hangar` works without installing.
+Git asks for a user name and password: give your account name and the **token**.
+
+Actions also need PyYAML (`pip install -e ".[actions]"`) and Docker, with the job image downloaded once: `docker pull python:3.12-slim`.
 
 ## Accounts
 
@@ -134,12 +128,81 @@ hangar wiki list my-project | show my-project Home | history my-project Home | d
 
 Pages are edited in the GUI or with these commands; git cannot fetch or push them through the server.
 
+## Workspace
+
+The workspace runs git on folders on your computer, from the terminal or the web GUI.
+
+![The workspace page, with staged and unstaged files, a diff, branches and a stash](site/assets/gui-workspace.png)
+
+```
+hangar workspace add path/to/my-project --user alice   # let alice use it in the GUI
+hangar workspace list | remove ID                      # folders added so far
+hangar workspace clone https://example.com/x.git       # any git address
+```
+
+In the folder itself (or with `--path`):
+
+```
+hangar workspace status | diff FILE [--staged] | stage FILES | unstage FILES | commit -m "Message"
+hangar workspace branches | branch NAME | switch NAME | delete-branch NAME | log
+hangar workspace fetch | pull | push [--force-with-lease]
+hangar workspace stash [-m NOTE] [-u] | stashes | unstash ID | drop-stash ID | discard FILES
+hangar workspace merge NAME | rebase NAME | cherry-pick SHA | revert SHA | reset SHA [--soft|--hard]
+hangar workspace resolve FILE --ours|--theirs | continue | abort
+hangar workspace blame FILE | reflog | tags | tag NAME [-m NOTE] | delete-tag NAME | push-tag NAME
+hangar workspace bisect start BAD GOOD | good | bad | skip | status | reset
+hangar workspace worktrees | worktree-add DIR BRANCH | worktree-remove DIR | submodules | submodule-update
+hangar workspace backups | restore NAME
+hangar workspace ai commit|explain|pr|readme [--question TEXT] [--show] [--yes]
+hangar workspace ai conflict FILE
+```
+
+- Only folders added from a terminal appear in the GUI, only for the account named, and never to access tokens. Nothing on the web can add a folder or run other git commands.
+- **Git runs the hooks and filters a folder is configured with, as you. Add only folders you trust.**
+- Work is kept, not thrown away. Before a reset, a rebase, dropping a stash, deleting an unmerged branch or a forced push, a copy is saved under `refs/hangar/backups/` (`hangar workspace backups`). "Discard" makes a stash. A hard reset is refused if it would overwrite a file git does not track.
+- A forced push only replaces the remote branch you were shown. `pull` only moves forward; where both sides have new commits, merge or rebase.
+- What is not kept: aborting a merge, rebase or conflicting stash loses whatever you resolved or staged since it started. Bringing a stash back needs nothing staged, so that staged work cannot be caught up in that.
+- The web page has a console for commands that only read (`status`, `log`, `diff`, `blame`, `grep` and similar). Every command and option must be on its list, and no path may leave the folder.
+- Commits use your own git name and email.
+
+### AI help
+
+Claude can suggest a commit message, explain the state you are in, propose a conflict resolution, and draft a README or pull request description. It needs `pip install anthropic` and your own credentials (`ant auth login` or `ANTHROPIC_API_KEY`), and costs money per request.
+
+- Nothing is sent until you press a button (or answer `y`), and you can read exactly what will be sent first.
+- Only staged changes and tracked files are sent. Files that usually hold secrets (`.env`, keys, credentials) are left out and key-shaped strings are masked. **This is a safety net, not a guarantee: read what is sent.**
+- Claude only suggests text. It runs nothing and changes nothing.
+- In the web GUI, only administrators see it.
+
+## Packages
+
+Publish files under a repository as a name and a version. A published file never changes.
+
+```
+hangar package publish demo mytool 1.0.0 dist/mytool-1.0.0.tar.gz
+curl -u NAME:TOKEN -T mytool-1.0.0.tar.gz http://127.0.0.1:8470/packages/demo/mytool/1.0.0/mytool-1.0.0.tar.gz
+hangar package list demo | download demo mytool 1.0.0 FILE | delete demo mytool 1.0.0
+```
+
+Downloading needs read access, publishing write access, deleting admin. Files are limited to 200 MB (`HANGAR_MAX_PACKAGE_MB`).
+
+## Pages
+
+Serve a branch (or a folder in it) as a web site:
+
+```
+hangar pages enable demo --folder docs    # then open http://demo.localhost:8470/
+hangar pages status demo | disable demo
+```
+
+**Published files can be read by anyone who can reach the server, without signing in**, even if the repository is private. It is off until a repository admin turns it on. Each site has its own host name, which serves nothing but that site. Browsers resolve `*.localhost` themselves; other tools may not.
+
 ## Command line
 
 The CLI works directly on your data; `hangar serve` does not need to be running, and no sign-in is needed.
 
 ```
-hangar repo create|list|view|clone
+hangar repo create|list|view|clone|fork
 hangar browse REPO [PATH] [--ref BRANCH]
 hangar log REPO [--ref BRANCH] [-n 20]
 hangar show REPO SHA
@@ -219,17 +282,37 @@ hangar pr review my-project 1
 
 ## Where data lives
 
-`~/.hangar/`: `repos/*.git` and `hangar.db`. Set `HANGAR_HOME` to move it. To back up, copy the folder while Hangar is stopped.
+`~/.hangar/`: `repos/*.git`, `packages/` and `hangar.db`. Set `HANGAR_HOME` to move it.
+
+```
+hangar backup DIR        # copy everything into an empty folder and check it, also while running
+hangar restore DIR       # into an empty HANGAR_HOME
+```
+
+## Running it for other people
+
+Behind a proxy with TLS, `hangar serve --url https://git.example.com`. The workspace is off then. See [docs/deploy.md](docs/deploy.md).
 
 ## Security
 
-The server listens on `127.0.0.1` only and has no HTTPS yet, so **do not expose the port** through a proxy, tunnel or container port mapping. See [SECURITY.md](SECURITY.md).
+The server listens on `127.0.0.1` only and has no TLS of its own. Do not expose the port through a tunnel or container mapping; to let others in, follow [docs/deploy.md](docs/deploy.md). See [SECURITY.md](SECURITY.md).
 
 ## Landing page
 
 `site/index.html` is a standalone page with screenshots in `site/assets/`. Open it in a browser or host the `site` folder on any static host. It loads two fonts from Google Fonts and has a picker for three colour themes (Aurora, Candy, Daylight).
 
 ## Development
+
+| Part | Technology |
+|---|---|
+| Server, CLI, API | Python standard library (`http.server`, `argparse`, `urllib`) |
+| Git hosting | the system `git` (smart HTTP, `merge-tree`) |
+| Storage | SQLite |
+| Web GUI | plain HTML, CSS and JavaScript, no build step |
+| Actions | PyYAML and Docker |
+| AI | Anthropic Python SDK (optional) |
+| Tests | `unittest` |
+| Design | Google Stitch |
 
 ```
 python -m unittest discover -s tests

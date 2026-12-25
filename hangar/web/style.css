@@ -131,3 +131,11 @@ tr.hunk, tr.meta { color: var(--link); background: var(--raised); }
 .split { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 16px; align-items: start; }
 .side { display: grid; gap: 8px; }
 @media (max-width: 800px) { .split { grid-template-columns: 1fr; } .row { flex-wrap: wrap; } }
+/* A long option in a list must not widen the side column. */
+.side { min-width: 0; }
+.side .form { grid-template-columns: minmax(0, 1fr); }
+.side select { width: 100%; }
+pre.sent { max-height: 320px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.branch { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.branch .actions { display: flex; flex-basis: 100%; gap: 4px; }
+.side .actions button, .side .bar button { padding: 3px 8px; font-size: 12px; }

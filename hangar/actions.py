@@ -13,7 +13,6 @@ import os
 import posixpath
 import re
 import secrets
-import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -297,12 +296,15 @@ def image():
 
 
 def _program():
-    program = shutil.which("docker")
-    # A relative answer means "in the current folder", which may be someone's checkout.
-    if not program or not os.path.isabs(program):
-        raise Unsupported("Actions need Docker, which was not found. Install Docker Desktop "
-                          "and start it.")
-    return program
+    # Not shutil.which: before Python 3.12, on Windows, it looks in the current folder first,
+    # which may be someone's checkout. Only folders named in full are searched.
+    name = "docker.exe" if os.name == "nt" else "docker"
+    for folder in os.get_exec_path():
+        program = os.path.join(folder, name)
+        if os.path.isabs(folder) and os.path.isfile(program) and os.access(program, os.X_OK):
+            return program
+    raise Unsupported("Actions need Docker, which was not found. Install Docker Desktop and "
+                      "start it.")
 
 
 def _docker(*args, input=None):
