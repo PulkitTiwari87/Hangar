@@ -777,6 +777,17 @@ class Folder(History):
                                 "subject": subject})
         return backups
 
+    def _require_room_for(self, stash):
+        """`git stash branch` switches first and applies afterwards, so anything in the way
+        would leave you on the new branch with nothing restored. Look before it starts."""
+        new = []
+        if not self._git("rev-parse", "--verify", "--quiet", f"{stash}^3", ok=(0, 1, 128))[0]:
+            out = self._git("ls-tree", "-r", "-z", "--name-only", f"{stash}^3")[1]
+            new = [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
+        if self._status()["unstaged"] or any((self.root / p).exists() for p in new):
+            raise HangarError("commit or stash your other changes first: this backup was made on "
+                              "an older commit, so it comes back on a branch of its own", 409)
+
     def restore_backup(self, backup):
         """A commit comes back as a new branch; uncommitted changes are applied again, on a new
         branch from where they were made if you have moved on."""
@@ -797,5 +808,6 @@ class Folder(History):
                 restored = ""
                 self._attempt("stash", "apply", sha)
             else:
+                self._require_room_for(sha)
                 self._do("stash", "branch", restored, sha)
             return {"restored": restored, "status": self._status()}

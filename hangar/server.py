@@ -33,6 +33,10 @@ STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
+    "/fx.js": ("fx.js", "text/javascript; charset=utf-8"),
+    "/bricolage.woff2": ("bricolage.woff2", "font/woff2"),
+    "/instrument.woff2": ("instrument.woff2", "font/woff2"),
 }
 GIT_PATH = re.compile(r"/([A-Za-z0-9._-]+?)(?:\.git)?/(info/refs|git-upload-pack|git-receive-pack)")
 SERVICES = ("git-upload-pack", "git-receive-pack")

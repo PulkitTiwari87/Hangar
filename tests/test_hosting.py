@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
@@ -14,6 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from hangar import cli, gitio
+from hangar import server
 from hangar.auth import Auth
 from hangar.gitio import HangarError
 from hangar.local import LocalForge
@@ -212,6 +214,17 @@ class CommandLine(Hosted):
         code, out = self.run_cli("pr", "merge", "demo", "1")
         self.assertEqual(code, 1)
         self.assertIn("hangar: cannot merge", out)
+
+
+class WebFiles(Hosted):
+    def test_every_file_the_page_asks_for_is_served(self):
+        web = Path(server.__file__).parent / "web"
+        wanted = set(re.findall(r'(?:src|href)="(/[^"#]+)"', (web / "index.html").read_text("utf-8")))
+        wanted |= set(re.findall(r"url\((/[^)]+)\)", (web / "style.css").read_text("utf-8")))
+        self.assertTrue({"/app.js", "/style.css"} <= wanted)
+        for path in sorted(wanted):
+            with urllib.request.urlopen(self.base + path) as response:
+                self.assertEqual(response.status, 200, path)
 
 
 if __name__ == "__main__":

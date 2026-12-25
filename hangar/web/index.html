@@ -1,23 +1,30 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="aurora">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Hangar</title>
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="#repos">Hangar</a>
-    <span id="crumb" class="mono muted"></span>
+    <span id="crumb" class="muted"></span>
     <form id="open" class="open" hidden>
-      <input id="open-input" aria-label="Open a repository" placeholder="Open a GitHub repo: owner/name  ( / )">
+      <input id="open-input" aria-label="Open a repository" placeholder="GitHub owner/name  ( / )">
     </form>
     <span id="account" class="account"></span>
   </header>
   <nav id="tabs" class="tabs" hidden></nav>
   <div id="error" class="banner" role="alert" hidden></div>
   <main id="main"></main>
+  <div class="themes" role="group" aria-label="Colour theme">
+    <button type="button" data-pick="aurora" aria-label="Aurora theme"><i class="sw-aurora"></i><span>Aurora</span></button>
+    <button type="button" data-pick="candy" aria-label="Candy theme"><i class="sw-candy"></i><span>Candy</span></button>
+    <button type="button" data-pick="daylight" aria-label="Daylight theme"><i class="sw-daylight"></i><span>Daylight</span></button>
+  </div>
+  <script src="/fx.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

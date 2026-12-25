@@ -20,7 +20,7 @@ No framework and no database server.
 
 Hangar is a working name, and this is version 0.2. **On its own it listens on your machine only.** It is not all of GitHub: there are no notifications, comments on diff lines, branch protection, webhooks or SSH. **Not tried yet:** a real reverse proxy and domain, the live Claude API from the workspace, and writing to real GitHub repositories; those are tested with stand-ins only.
 
-**Contents:** [Quick start](#quick-start) · [Accounts](#accounts) · [Permissions](#permissions) · [Forks and wiki](#forks-and-wiki) · [Workspace](#workspace) · [Packages](#packages) · [Pages](#pages) · [Command line](#command-line) · [Actions](#actions) · [GitHub](#github) · [Claude](#claude) · [Backups](#where-data-lives) · [For other people](#running-it-for-other-people) · [Security](#security) · [Development](#development)
+**Contents:** [Quick start](#quick-start) · [Sample data](#try-it-with-sample-data) · [Accounts](#accounts) · [Permissions](#permissions) · [Forks and wiki](#forks-and-wiki) · [Workspace](#workspace) · [Packages](#packages) · [Pages](#pages) · [Command line](#command-line) · [Actions](#actions) · [GitHub](#github) · [Claude](#claude) · [Backups](#where-data-lives) · [For other people](#running-it-for-other-people) · [Security](#security) · [Development](#development)
 
 ## Quick start
 
@@ -47,6 +47,16 @@ git push -u origin main
 Git asks for a user name and password: give your account name and the **token**.
 
 Actions also need PyYAML (`pip install -e ".[actions]"`) and Docker, with the job image downloaded once: `docker pull python:3.12-slim`.
+
+## Try it with sample data
+
+```
+python demo/demo.py          # then open http://127.0.0.1:8471
+```
+
+It fills a throwaway folder, `.demo-home/`, with made-up repositories, pull requests, issues, Actions runs, a wiki, a board, a package, a published site and a working copy. Your own data is not touched. The sign-in is written to `.demo-home/login.txt`. The Actions runs need Docker.
+
+The web app has the landing page's look, with three themes (Aurora, Candy, Daylight) picked in the bottom corner.
 
 ## Accounts
 
@@ -299,7 +309,7 @@ The server listens on `127.0.0.1` only and has no TLS of its own. Do not expose 
 
 ## Landing page
 
-`site/index.html` is a standalone page with screenshots in `site/assets/`. Open it in a browser or host the `site` folder on any static host. It loads two fonts from Google Fonts and has a picker for three colour themes (Aurora, Candy, Daylight).
+`site/index.html` is a standalone page with screenshots in `site/assets/`. Every push to `main` publishes it to GitHub Pages (`.github/workflows/pages.yml`), once Pages is turned on under the repository's Settings > Pages > Source: **GitHub Actions**. It also works opened straight from disk. It loads two fonts from Google Fonts and has a picker for three colour themes (Aurora, Candy, Daylight).
 
 ## Development
 
@@ -312,7 +322,8 @@ The server listens on `127.0.0.1` only and has no TLS of its own. Do not expose 
 | Actions | PyYAML and Docker |
 | AI | Anthropic Python SDK (optional) |
 | Tests | `unittest` |
-| Design | Google Stitch |
+| Design | Google Stitch for the first screens; three themes shared by the app and the landing page |
+| Fonts | Bricolage Grotesque and Instrument Sans, SIL Open Font License |
 
 ```
 python -m unittest discover -s tests

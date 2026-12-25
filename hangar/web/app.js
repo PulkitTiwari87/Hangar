@@ -76,6 +76,13 @@ const empty = (text) => h("div", { class: "empty" }, text);
 const rows = (items, fallback, extra) => h("div", { class: "rows " + (extra || "") }, items.length ? items : empty(fallback));
 const badge = (state) => h("span", { class: "badge " + (state === "open" ? "open-state" : state) }, state.replace("_", " "));
 const chip = (text) => h("span", { class: "chip mono" }, text);
+// The same name always gets the same colour.
+const hue = (text) => [...(text || "?")].reduce((sum, c) => (sum * 31 + c.codePointAt(0)) % 360, 7);
+function avatar(name) {
+  const el = h("span", { class: "avatar", "aria-hidden": "true" }, (name || "?").replace(/[^\p{L}\p{N}]/gu, "").slice(0, 2).toUpperCase());
+  el.style.setProperty("--hue", hue(name));
+  return el;
+}
 const panel = (title, body) => h("section", { class: "panel" }, h("header", null, title), body);
 const section = (title, note) => h("div", { class: "section" }, h("h2", null, title), h("span", { class: "muted mono" }, note));
 const counts = (added, removed) => [h("span", { class: "plus mono" }, "+" + added), h("span", { class: "minus mono" }, "-" + removed)];
@@ -175,18 +182,51 @@ const starButton = (repo) => button(`${repo.starred ? "★" : "☆"} ${repo.star
   await render();
 }, "star");
 
+// A repository's languages take several git commands: ask once per push, and only for cards on screen.
+const stacks = new Map();
+function stackOf(repo) {
+  const key = `${repo.name} ${repo.updated}`;
+  if (!stacks.has(key)) stacks.set(key, api("stack", { repo: repo.name }).catch(() => { stacks.delete(key); return { languages: [] }; }));
+  return stacks.get(key);
+}
+
 async function reposView() {
   const repos = (await api("repos", {})).sort((a, b) => b.starred - a.starred); // starred first
-  const list = h("div", null);
-  const draw = (filter) => list.replaceChildren(rows(
-    repos.filter((r) => r.name.toLowerCase().includes(filter.toLowerCase())).map((r) =>
-      h("div", { class: "row repo" },
-        h("div", { class: "grow" },
-          h("div", null, h("a", { class: "mono name", href: link("code", { repo: r.name }) }, r.name), chip(r.default_branch), " ", chip(r.visibility)),
-          h("div", { class: "muted" }, [r.owner || "no owner", r.description].filter(Boolean).join(" · "))),
-        h("span", { class: "muted mono" }, ago(r.updated) || "empty"),
-        starButton(r))),
-    repos.length ? "No repository matches." : "No repositories yet. Create one, then push to it."));
+  const waiting = new Map(); // card -> fills in its languages
+  const seen = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      seen.unobserve(entry.target);
+      waiting.get(entry.target)();
+    }
+  });
+  const card = (r) => {
+    const langs = h("div", { class: "langbar" });
+    const main = h("span", { class: "muted" });
+    const el = h("article", { class: "repo-card spot" },
+      h("header", null, h("a", { class: "name", href: link("code", { repo: r.name }) }, r.name), starButton(r)),
+      h("p", { class: "muted" }, r.description || "No description yet."),
+      langs,
+      h("div", { class: "meta" }, avatar(r.owner || r.name), h("span", null, r.owner || "no owner"), chip(r.visibility), main,
+        h("span", { class: "muted" }, r.updated ? ago(r.updated) : "empty")));
+    waiting.set(el, async () => {
+      const stack = await stackOf(r);
+      langs.replaceChildren(...stack.languages.map((l, i) => {
+        const part = h("span", { class: "lang" + (i % 8), title: `${l.name} ${l.percent}%` });
+        part.style.flexGrow = l.percent;
+        return part;
+      }));
+      main.textContent = stack.languages.length ? stack.languages[0].name : "";
+    });
+    seen.observe(el);
+    return el;
+  };
+  const cards = repos.map((r) => [r.name.toLowerCase(), card(r)]);
+  const none = h("div", { class: "panel" }, empty(repos.length ? "No repository matches." : "No repositories yet. Create one, then push to it."));
+  const draw = (filter) => {
+    for (const [name, el] of cards) el.hidden = !name.includes(filter.toLowerCase());
+    none.hidden = cards.some(([, el]) => !el.hidden);
+  };
   draw("");
   const creator = form([["name", "Repository name"], ["description", "Short description"], ["owner", "Owner: an organisation you own (yourself if empty)"]], "Create", async (v) => {
     if (!v.owner) delete v.owner;
@@ -195,12 +235,21 @@ async function reposView() {
   });
   creator.hidden = true;
   const push = `git remote add origin ${location.origin}/NAME.git\ngit push -u origin main`;
+  const latest = repos.map((r) => r.updated).filter(Boolean).sort().pop();
+  const stat = (value, label) => h("div", null, h("b", null, String(value)), h("span", null, label));
   return [
-    h("div", { class: "bar" }, h("h1", null, "Repositories"), h("span", { class: "muted mono" }, String(repos.length)),
-      h("button", { class: "primary push", onclick: () => { creator.hidden = !creator.hidden; } }, "New repository")),
+    h("section", { class: "stage home-stage" },
+      h("h1", null, h("span", null, "Welcome back,"), h("span", null, h("em", null, me.name + "."))),
+      h("div", { class: "stats" },
+        stat(repos.length, repos.length === 1 ? "repository" : "repositories"),
+        stat(repos.filter((r) => r.starred).length, "starred"),
+        stat(latest ? ago(latest) : "none yet", "last push"))),
+    h("div", { class: "bar" }, h("h2", null, "Repositories"),
+      h("button", { type: "button", class: "primary push", onclick: () => { creator.hidden = !creator.hidden; } }, "New repository")),
     creator,
     h("input", { class: "filter", placeholder: "Filter repositories...", "aria-label": "Filter repositories", oninput: (e) => draw(e.target.value) }),
-    list,
+    h("div", { class: "repos" }, cards.map(([, el]) => el)),
+    none,
     panel([h("div", { class: "grow" }, h("strong", null, "Push an existing repository"),
       h("div", { class: "muted" }, "Create it here first, then replace NAME.")), copyButton(push)], h("pre", null, push)),
   ];
@@ -279,7 +328,7 @@ async function codeView({ repo, ref, path = "" }) {
   // The stack is extra information: the page still works if it cannot be read.
   const stack = path ? null : await api("stack", { repo, ref: branch }).catch(() => null);
   const fork = path || repo.includes("/") ? null : forkBar(repo, branch, info.parent);
-  return [fork, bar, listing, stackPanel(stack), extra];
+  return [h("h1", null, repo), info.description ? h("p", { class: "muted" }, info.description) : null, fork, bar, listing, stackPanel(stack), extra];
 }
 
 async function searchView({ repo, ref, query = "" }) {
@@ -330,7 +379,7 @@ async function runsView({ repo }) {
       h("div", null, "Workflows run in Docker containers on the server. You turn them on from a terminal there:"),
       h("pre", null, `hangar actions enable ${repo}`))));
   }
-  return [top, rows(runs.map((r) => h("div", { class: "row" },
+  return [h("h1", null, "Actions"), top, rows(runs.map((r) => h("div", { class: "row" },
     badge(r.status),
     h("a", { class: "grow", href: link("run", { repo, id: r.id }) }, r.workflow),
     h("span", { class: "muted" }, r.event),
@@ -370,11 +419,13 @@ async function releasesView({ repo }) {
 
 async function commitsView({ repo, ref }) {
   const commits = await api("log", { repo, ...(ref && { ref }), limit: 100 });
-  return [rows(commits.map((c) => h("div", { class: "row" },
-    h("a", { class: "mono", href: link("commit", { repo, sha: c.sha }) }, c.sha.slice(0, 10)),
-    h("span", { class: "grow" }, c.subject),
-    h("span", { class: "muted" }, c.author),
-    h("span", { class: "muted mono", title: c.date }, ago(c.date)))), "No commits yet.")];
+  return [h("h1", null, "History"), h("p", { class: "muted" }, plural(commits.length, "commit")),
+    rows(commits.map((c) => h("div", { class: "row" },
+      avatar(c.author),
+      h("a", { class: "chip mono", href: link("commit", { repo, sha: c.sha }) }, c.sha.slice(0, 8)),
+      h("span", { class: "grow" }, c.subject),
+      h("span", { class: "muted" }, c.author),
+      h("span", { class: "muted mono", title: c.date }, ago(c.date)))), "No commits yet.", "timeline")];
 }
 
 async function commitView({ repo, sha }) {
@@ -405,6 +456,7 @@ async function listView({ repo, kind, state = "open", head }) {
   const states = ["open", "closed", ...(kind === "pr" ? ["merged"] : []), "all"];
   return [
     h("div", { class: "bar" },
+      h("h1", null, kind === "pr" ? "Pull requests" : "Issues"),
       h("select", { "aria-label": "State", onchange: (e) => { location.hash = link("list", { repo, kind, state: e.target.value }); } },
         states.map((s) => h("option", { value: s, selected: s === state }, s))),
       h("button", { class: "primary push", onclick: () => { creator.hidden = !creator.hidden; } }, "New " + noun)),
@@ -426,7 +478,7 @@ async function itemView({ repo, kind, number }) {
   const total = (key) => files.reduce((sum, f) => sum + f[key], 0);
 
   const thread = item.comments.map((c) => panel(
-    [h("strong", { class: "mono" }, c.author), c.verdict ? badge(c.verdict) : null, h("span", { class: "muted mono push", title: c.created }, ago(c.created))],
+    [avatar(c.author), h("strong", null, c.author), c.verdict ? badge(c.verdict) : null, h("span", { class: "muted mono push", title: c.created }, ago(c.created))],
     h("div", { class: "body" }, c.body)));
   const box = h("textarea", { placeholder: "Write a comment", "aria-label": "Comment" });
   const comment = (verdict) => send("comment", { body: box.value, ...(verdict && { verdict }) });
@@ -474,7 +526,7 @@ async function itemView({ repo, kind, number }) {
       files.length ? [h("span", { class: "muted" }, "· " + plural(files.length, "file") + " changed"), counts(total("added"), total("removed"))] : null),
     h("div", { class: "split" },
       h("div", null,
-        panel([h("strong", { class: "mono" }, item.author), h("span", { class: "muted" }, "opened this " + (kind === "pr" ? "pull request" : "issue")),
+        panel([avatar(item.author), h("strong", null, item.author), h("span", { class: "muted" }, "opened this " + (kind === "pr" ? "pull request" : "issue")),
           h("span", { class: "muted mono push", title: item.created }, ago(item.created))],
         h("div", { class: "body" }, item.body || "No description.")),
         thread.length ? section("Activity & reviews", plural(thread.length, "comment")) : null,
@@ -486,12 +538,17 @@ async function itemView({ repo, kind, number }) {
 }
 
 function loginView() {
-  return [h("div", { class: "login" }, h("h1", null, "Sign in"),
-    form([["name", "User name"], ["password", "Password", "password"]], "Sign in", async (v) => {
-      me = await api("login", v, true);
-      await render();
-    }),
-    h("p", { class: "muted" }, "Accounts are made from a terminal: python -m hangar user add NAME"))];
+  return [h("section", { class: "stage login-stage" },
+    h("div", null,
+      h("h1", null, h("span", null, "Every branch"), h("span", null, "lands ", h("em", null, "at home."))),
+      h("p", { class: "sub" }, "Your own code hosting: pull requests, issues, Actions and your git folders, on your machine.")),
+    h("div", { class: "login" }, h("h2", null, "Sign in"),
+      form([["name", "User name"], ["password", "Password", "password"]], "Sign in", async (v) => {
+        me = await api("login", v, true);
+        shownHash = null;
+        await render();
+      }),
+      h("p", { class: "muted" }, "Accounts are made from a terminal: python -m hangar user add NAME")))];
 }
 
 async function tokensView() {
@@ -967,13 +1024,16 @@ async function workspaceToolsView({ id, blame }) {
 
 function drawAccount() {
   $("open").hidden = !me || !me.admin; // GitHub is reached with the owner's token: administrators only
+  const here = location.hash.slice(1).split("?")[0];
+  const to = (href, label, views) => h("a", { href, "aria-current": views.includes(here) && "page" }, label);
   $("account").replaceChildren(...(me ? [
-    h("span", { class: "muted" }, me.name),
-    me.workspace && h("a", { href: "#workspace" }, "Workspace"),
-    h("a", { href: "#orgs" }, "Organisations"),
-    h("a", { href: "#tokens" }, "Tokens"),
+    to("#repos", "Repositories", ["", "repos"]),
+    me.workspace && to("#workspace", "Workspace", ["workspace", "ws", "wstools"]),
+    to("#orgs", "Organisations", ["orgs", "org"]),
+    to("#tokens", "Tokens", ["tokens"]),
+    avatar(me.name), h("span", null, me.name),
     button("Sign out", async () => { await api("logout", {}, true); me = null; location.hash = ""; await render(); }),
-  ] : []));
+  ].filter(Boolean) : []));
 }
 
 const VIEWS = {
@@ -1010,9 +1070,12 @@ function drawTabs(view, params) {
   ].map(([key, label, href]) => h("a", { href, "aria-current": key === active && "page" }, label)));
 }
 
+let shownHash = null;
+
 async function render() {
   const mine = ++renderCount;
   const [view, query] = location.hash.slice(1).split("?");
+  const arrived = location.hash !== shownHash; // animate on arriving, not after each click
   const name = VIEWS[view] ? view : "repos";
   const params = Object.fromEntries(new URLSearchParams(query));
   showError(null);
@@ -1021,18 +1084,26 @@ async function render() {
     if (mine !== renderCount) return;
   }
   drawAccount();
+  const place = (nodes) => {
+    const main = $("main");
+    main.classList.remove("enter");
+    main.replaceChildren(...nodes);
+    if (arrived) { void main.offsetWidth; main.classList.add("enter"); }
+    window.fx.attach(main.querySelector(".stage"));
+    shownHash = me ? location.hash : null;
+  };
   if (!me) {
     drawTabs("login", {});
-    $("main").replaceChildren(...loginView());
+    place(loginView());
     return;
   }
   drawTabs(name, params);
   try {
     const nodes = await VIEWS[name](params);
-    if (mine === renderCount) $("main").replaceChildren(...nodes.flat(Infinity).filter(Boolean));
+    if (mine === renderCount) place(nodes.flat(Infinity).filter(Boolean));
   } catch (error) {
     if (mine !== renderCount) return;
-    $("main").replaceChildren();
+    place([]);
     showError(error);
   }
 }

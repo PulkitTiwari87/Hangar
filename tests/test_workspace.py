@@ -515,6 +515,23 @@ class SettingAside(Folder):
         git(self.folder, "stash", "drop", "-q")
         self.assertEqual(self.read("b.txt"), "staged and not committed\n")
 
+    def test_a_backup_from_an_older_commit_never_leaves_you_half_moved(self):
+        self.write("notes.txt", "kept\n")
+        self.ok("ws_stash")
+        [stash] = self.ok("ws_stashes")
+        self.ok("ws_stash_drop", stash=stash["id"])
+        self.write("other.txt", "x\n")
+        self.save("second")
+        self.write("other.txt", "changed\n")
+        [backup] = self.ok("ws_backups")
+        status, body = self.ws("ws_restore_backup", backup=backup["name"])
+        self.assertEqual(status, 409, body)
+        self.assertEqual(git(self.folder, "branch", "--show-current").strip(), "main")
+        self.assertEqual(self.read("other.txt"), "changed\n")
+        git(self.folder, "checkout", "-q", "--", "other.txt")
+        self.ok("ws_restore_backup", backup=backup["name"])
+        self.assertEqual(self.read("notes.txt"), "kept\n")
+
     def test_nothing_to_stash_is_said(self):
         status, body = self.ws("ws_stash")
         self.assertEqual(status, 400, body)
