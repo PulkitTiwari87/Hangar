@@ -27,8 +27,8 @@ Hangar is a working name, and this is version 0.2. **On its own it listens on yo
 You need Python 3.10 or newer and git 2.38 or newer.
 
 ```
-git clone https://github.com/PulkitTiwari87/Hanger.git
-cd Hanger
+git clone https://github.com/PulkitTiwari87/Hangar.git
+cd Hangar
 pip install -e .
 hangar user add alice --admin
 hangar repo create my-project --owner alice
