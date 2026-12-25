@@ -10,7 +10,7 @@ When Actions are enabled for a repository, **anyone with write access to it can 
 - A container is not a virtual machine: a flaw in Docker or the kernel could let a job out. Docker Desktop puts its containers inside a virtual machine of its own.
 - The image decides what a job has to work with. Choose `HANGAR_ACTIONS_IMAGE` as carefully as any software you install.
 - On Linux, the account that runs Hangar needs access to Docker, which amounts to root on that machine.
-- A job can use processor and memory up to its limits, and jobs run one at a time, so one can delay the others.
+- A job can use processor and memory up to its limits. Jobs run one at a time unless the server is started with `--jobs`; each one more may use that much again.
 
 ## The git workspace
 
@@ -32,7 +32,8 @@ Package files are stored under random names, served only as downloads, and never
 - People and programs without an account: every API call and git request needs a sign-in cookie or an access token.
 - Password guessing: passwords are stored as scrypt hashes, and sign-in locks for five minutes after five wrong tries. Sessions and tokens are stored only as SHA-256 hashes.
 - Web pages you visit: the `Host` header is checked (DNS rebinding), writes need a JSON content type and a matching `Origin`, and the session cookie is `HttpOnly` and `SameSite=Strict`.
-- Changing code between review and merge: the GUI merges only the commit it showed.
+- Changing code between review and merge: the GUI merges only the commit it showed. A queued pull request is dropped if its branch changes, and the access of whoever queued it is checked again when it lands.
+- Pushing to a protected branch over HTTP: refused for everyone. Approvals count only for the current commit, from people other than the author.
 - Pull requests from forks starting Actions, and pushes that forge a pull request or edit the wiki: those refs refuse pushes.
 - Use of your GitHub token or Anthropic account by others: only administrators can reach those through the server.
 - Reading or changing other people's repositories: every request is checked against the account's role on that repository. A repository you may not read answers like one that does not exist.
@@ -45,6 +46,7 @@ Package files are stored under random names, served only as downloads, and never
 - Copies: anyone who can read a repository can fork it and share the fork as they like. Removing their access later does not remove the copy.
 - Merging a pull request from a fork while Actions are on runs that code in a job container. The proposer needs only read access.
 - Anyone who can read your files: the `hangar` command and the data folder need no sign-in.
+- Writing to a repository's folder on disk, which goes round branch protection, and `hangar` commands run there, which can change the protection itself.
 - A proxy set up wrongly: Hangar has no TLS of its own and trusts the proxy on its machine for the client address. See [docs/deploy.md](docs/deploy.md).
 - Running out of disk or being flooded with requests: there are size and time limits on each request, but no quotas or rate limits.
 - Other servers on the same host name: without a public address, a browser sends the session cookie to any port on `127.0.0.1`.

@@ -107,14 +107,17 @@ function parseDiff(diff) {
   return files;
 }
 
-const numbered = (lines) => h("table", null, h("tbody", null, lines.map(([kind, ...cells]) =>
-  h("tr", { class: kind }, cells.map((cell, i) =>
-    h("td", { class: i < cells.length - 1 ? "ln" : null }, String(cell) || " "))))));
+// `notes(path, kind, cells, row)` may add rows under a line, such as comments.
+const numbered = (lines, path, notes) => h("table", null, h("tbody", null, lines.map(([kind, ...cells]) => {
+  const row = h("tr", { class: kind }, cells.map((cell, i) =>
+    h("td", { class: i < cells.length - 1 ? "ln" : null }, String(cell) || " ")));
+  return notes ? [row, notes(path, kind, cells, row)] : row;
+})));
 
-const diffView = (files) => files.length
+const diffView = (files, notes) => files.length
   ? files.map((f) => h("details", { class: "panel diff", open: true },
     h("summary", null, h("span", { class: "mono grow" }, f.name), counts(f.added, f.removed)),
-    numbered(f.lines)))
+    numbered(f.lines, f.name, notes)))
   : h("div", { class: "panel" }, empty("No changes."));
 
 // A small Markdown reader that builds DOM nodes; nothing is parsed as HTML.
@@ -481,13 +484,44 @@ async function itemView({ repo, kind, number }) {
     [avatar(c.author), h("strong", null, c.author), c.verdict ? badge(c.verdict) : null, h("span", { class: "muted mono push", title: c.created }, ago(c.created))],
     h("div", { class: "body" }, c.body)));
   const box = h("textarea", { placeholder: "Write a comment", "aria-label": "Comment" });
-  const comment = (verdict) => send("comment", { body: box.value, ...(verdict && { verdict }) });
+  // A verdict is about the commit on this page, not one pushed since it loaded.
+  const comment = (verdict) => send("comment", { body: box.value, ...(verdict && { verdict, ...(item.head_sha && { sha: item.head_sha }) }) });
+  const note = (c, where) => [h("div", { class: "bar" }, avatar(c.author), h("strong", null, c.author), where,
+    h("span", { class: "muted mono", title: c.created }, ago(c.created))), h("div", { class: "body" }, c.body)];
+  const onLines = item.line_comments || []; // GitHub pull requests have none here
+  const lineNotes = (path, kind, [oldLine, newLine], row) => {
+    if (kind === "hunk" || kind === "meta") return null;
+    const side = kind === "del" ? "old" : "new";
+    const line = side === "old" ? oldLine : newLine;
+    const under = (...content) => h("tr", { class: "said" }, h("td", { colspan: "3" }, content));
+    row.lastChild.prepend(h("button", { type: "button", class: "say", "aria-label": `Comment on line ${line}`, title: "Comment on this line", onclick: () => {
+      const text = h("textarea", { placeholder: `Comment on line ${line}`, "aria-label": `Comment on line ${line}` });
+      const editor = under(text, h("div", { class: "bar" },
+        button("Add comment", async () => { await api("line_comment", { repo, number: item.number, path, side, line, body: text.value, sha: item.head_sha }, true); await render(); }, "primary"),
+        button("Cancel", () => editor.remove())));
+      row.after(editor);
+      text.focus();
+    } }, "+"));
+    return onLines.filter((c) => !c.outdated && c.path === path && c.side === side && c.line === line).map((c) => under(note(c)));
+  };
 
   const actions = [];
   if (kind === "pr" && item.state === "open") {
+    // head_sha: merge only what is on this page, not what was pushed since it loaded.
+    const merge = (method) => async () => { await api("merge_pr", { repo, number: item.number, method, ...(item.head_sha && { sha: item.head_sha }) }, true); await render(); };
+    const merging = [button("Merge", merge("merge"), "primary"), button("Squash and merge", merge("squash"))];
+    for (const each of merging) each.disabled = Boolean(item.merge_blocked);
+    // Queueing is allowed while blocked: it lands when it becomes ready.
+    const queue = (method) => async () => { await api("queue_pr", { repo, number: item.number, method, ...(item.head_sha && { sha: item.head_sha }) }, true); await render(); };
+    const queued = item.queued;
     actions.push(
-      // head_sha: merge only what is on this page, not what was pushed since it loaded.
-      button("Merge", async () => { await api("merge_pr", { repo, number: item.number, ...(item.head_sha && { sha: item.head_sha }) }, true); await render(); }, "primary"),
+      item.merge_blocked ? h("div", { class: "blocked" }, `Cannot be merged yet: ${item.merge_blocked}`) : null,
+      merging,
+      queued === undefined ? null // not a hosted repository
+        : queued?.state === "waiting" ? [h("div", { class: "muted" }, `In the merge queue: ${queued.reason || "lands on the next pass"}`),
+          button("Remove from queue", async () => { await api("dequeue_pr", { repo, number: item.number }, true); await render(); })]
+          : [queued ? h("div", { class: "blocked" }, `Dropped from the queue: ${queued.reason}`) : null,
+            h("div", { class: "pair" }, button("Merge when ready", queue("merge")), button("Squash when ready", queue("squash")))],
       h("div", { class: "pair" }, button("Approve", () => comment("approve")), button("Request changes", () => comment("request_changes"))));
   }
   if (item.state !== "merged") {
@@ -507,6 +541,7 @@ async function itemView({ repo, kind, number }) {
       h("div", { class: "bar" }, badge(c.status), h("a", { href: link("run", { repo, id: c.id }) }, c.workflow),
         h("span", { class: "muted" }, c.event)))));
   }
+  const moved = onLines.filter((c) => c.outdated);
   if (kind === "pr") {
     const output = h("div", null);
     const ask = (task) => async () => {
@@ -532,7 +567,9 @@ async function itemView({ repo, kind, number }) {
         thread.length ? section("Activity & reviews", plural(thread.length, "comment")) : null,
         thread,
         h("div", { class: "panel form" }, box, h("div", null, button("Comment", () => comment()))),
-        kind === "pr" ? [section("Diff", plural(files.length, "file")), diffView(files)] : null),
+        moved.length ? [section("Comments on lines that have changed", plural(moved.length, "comment")),
+          moved.map((c) => h("div", { class: "panel form" }, note(c, chip(`${c.path}:${c.line}`)), h("pre", null, c.text)))] : null,
+        kind === "pr" ? [section("Diff", plural(files.length, "file")), diffView(files, item.line_comments && lineNotes)] : null),
       h("aside", { class: "side" }, side)),
   ];
 }
@@ -652,6 +689,132 @@ async function pagesPanel(repo) {
       site.enabled ? button("Turn off", () => set(false), "danger") : null)));
 }
 
+async function protectionPanel(repo) {
+  const [rules, info] = await Promise.all([api("protections", { repo }), api("repo", { repo })]);
+  const change = async (name, params) => { await api(name, { repo, ...params }, true); await render(); };
+  const branch = select("Branch to protect", info.branches, info.default_branch);
+  const approvals = select("Approvals needed", ["0", "1", "2", "3", "4", "5", "6"], "0");
+  const checks = h("input", { type: "checkbox" });
+  return panel(h("strong", null, "Branch protection"), h("div", { class: "form" },
+    h("div", { class: "muted" }, "A protected branch changes only by merging a pull request: pushes to it are refused, for everyone."),
+    rules.map((r) => h("div", { class: "bar" }, chip(r.branch),
+      h("span", { class: "muted grow" }, [r.approvals ? plural(r.approvals, "approval") : null, r.checks ? "passing checks" : null].filter(Boolean).join(", ") || "pull requests only"),
+      button("Remove", () => change("unprotect", { branch: r.branch }), "danger"))),
+    info.branches.length ? [branch, h("label", null, "Approvals needed from others ", approvals),
+      h("label", null, checks, " Require passing checks (pull requests from forks never run any)"),
+      h("div", null, button("Protect", () => change("protect", { branch: branch.value, approvals: Number(approvals.value), checks: checks.checked })))]
+      : h("div", { class: "muted" }, "Push a branch first.")));
+}
+
+// For owners only: the server refuses anyone else.
+function dangerPanel(repo) {
+  const newName = h("input", { placeholder: "New name", "aria-label": "New repository name" });
+  const typed = h("input", { placeholder: `Type ${repo} to delete it`, "aria-label": "Repository name, to confirm deleting" });
+  return panel(h("strong", null, "Rename or delete"), h("div", { class: "form" },
+    h("div", { class: "muted" }, "Clones keep the old address until they are pointed at the new one."), newName,
+    h("div", null, button("Rename", async () => {
+      const renamed = await api("rename_repo", { repo, new_name: newName.value.trim() }, true);
+      location.hash = link("settings", { repo: renamed.name });
+    })),
+    h("div", { class: "muted" }, "Deleting removes its issues, pull requests, packages and site. The git folder, wiki included, is kept in Hangar's trash folder on the server."), typed,
+    h("div", null, button("Delete repository", async () => {
+      await api("delete_repo", { repo, confirm: typed.value }, true);
+      location.hash = "#repos";
+    }, "danger"))));
+}
+
+// Many pull requests: what waits to land, what has landed, and what it takes to keep up.
+async function flowView({ repo }) {
+  const f = await api("flow", { repo });
+  const landed = f.days.reduce((sum, d) => sum + d.merged, 0);
+  const most = Math.max(1, ...f.days.map((d) => d.merged));
+  const chart = h("div", { class: "chart", role: "img", "aria-label": `Merged in each of the last ${f.days.length} days, ${landed} in all` },
+    f.days.map((d) => {
+      const bar = h("i", { title: `${d.day}: ${d.merged}` });
+      bar.style.setProperty("--h", `${(100 * d.merged) / most}%`);
+      return bar;
+    }));
+  const stat = (value, label) => h("div", null, h("b", null, String(value)), h("span", null, label));
+  const drop = (e) => button("Remove", async () => { await api("dequeue_pr", { repo, number: e.number }, true); await render(); });
+  const title = (p) => h("a", { class: "grow", href: link("item", { repo, kind: "pr", number: p.number }) }, `#${p.number} ${p.title}`);
+
+  const picks = [];
+  const squash = h("input", { type: "checkbox" });
+  const waitingToBeQueued = f.unqueued.map((p) => {
+    const pick = p.sha ? h("input", { type: "checkbox", "aria-label": `Select #${p.number}` }) : null;
+    if (pick) picks.push({ pick, p });
+    return h("div", { class: "row" }, pick || h("span", { class: "chip" }, p.from_fork ? "fork" : "no branch"), title(p),
+      h("span", { class: "muted mono" }, p.from_fork ? "read it, then queue it from its page" : p.author));
+  });
+  const queueSelected = async () => {
+    const chosen = picks.filter(({ pick }) => pick.checked);
+    if (!chosen.length) throw new Error("Tick the pull requests to queue first.");
+    const refused = [];
+    for (const { p } of chosen) { // one at a time, so that one refusal does not stop the rest
+      try {
+        await api("queue_pr", { repo, number: p.number, sha: p.sha, method: squash.checked ? "squash" : "merge" }, true);
+      } catch (error) { refused.push(`#${p.number}: ${error.message}`); }
+    }
+    await render();
+    if (refused.length) showError(new Error(refused.join("; ")));
+  };
+
+  const perDay = h("input", { type: "number", min: "1", value: "1000", "aria-label": "Pull requests a day" });
+  const minutes = h("input", { type: "number", min: "0", step: "0.5", value: "5", "aria-label": "Minutes per check run" });
+  const answer = h("p", { class: "muted", "aria-live": "polite" });
+  const work = () => {
+    const n = Math.max(1, Number(perDay.value) || 1);
+    const each = Math.max(0, Number(minutes.value) || 0);
+    const jobs = Math.max(1, Math.ceil((n * each) / 1440));
+    answer.textContent = `One has to land every ${(86400 / n).toFixed(1)} seconds, day and night. Checking each one takes ${plural(jobs, "job")} running at once: hangar serve --jobs ${jobs}`;
+  };
+  perDay.addEventListener("input", work);
+  minutes.addEventListener("input", work);
+  work();
+
+  const rule = (ok, what, detail) => h("div", { class: "row" }, h("span", { class: "mark " + (ok ? "on" : "off"), "aria-label": ok ? "on" : "not set up" }, ok ? "✓" : "–"),
+    h("div", { class: "grow wraps" }, h("strong", null, what), h("div", { class: "muted" }, detail)));
+  const guarded = f.rules.map((r) => r.branch).join(", ");
+  const checked = f.rules.some((r) => r.checks);
+
+  return [
+    h("div", { class: "bar" }, h("h1", null, "Flow")),
+    h("p", { class: "muted" }, "Landing many pull requests without anyone clicking Merge."),
+    h("section", { class: "panel pad" },
+      h("div", { class: "stats" }, stat(f.days.at(-1).merged, "merged today"), stat(landed, `in ${f.days.length} days`),
+        stat(f.open, "open"), stat(f.queue.length, "waiting to land")),
+      chart,
+      h("div", { class: "bar axis muted mono" }, h("span", { class: "grow" }, f.days[0].day), h("span", null, "today (UTC)"))),
+    section("Merge queue", plural(f.queue.length, "pull request")),
+    rows(f.queue.map((e, i) => h("div", { class: "row" }, h("span", { class: "chip mono" }, String(i + 1)), title(e),
+      h("span", { class: "muted wraps" }, e.reason || "lands on the next pass"), e.method === "squash" ? chip("squash") : null, drop(e))),
+      "Nothing is waiting."),
+    f.dropped.length ? [section("Dropped", "fix, then queue again"),
+      rows(f.dropped.map((e) => h("div", { class: "row" }, badge("dropped"), title(e), h("span", { class: "muted wraps" }, e.reason), drop(e))), "")] : null,
+    section("Not queued", plural(f.unqueued.length, "open pull request")),
+    f.unqueued.length ? h("div", { class: "bar" },
+      button("Select all", async () => { const all = picks.every(({ pick }) => pick.checked); picks.forEach(({ pick }) => { pick.checked = !all; }); }),
+      h("label", null, squash, " Squash"), button("Add to merge queue", queueSelected, "primary")) : null,
+    rows(waitingToBeQueued, "Nothing else to queue."),
+    section("Keeping up", "what this repository has switched on"),
+    rows([
+      rule(f.rules.length > 0, "A protected base branch", f.rules.length ? `${guarded}: changes only through pull requests.` : "Anyone with write access can push past the queue. Protect the branch in Settings."),
+      rule(f.actions && checked, "Required checks", f.actions && checked ? "A pull request lands only when its own runs pass." : "Turn Actions on and require passing checks, so that broken changes are dropped without a person looking."),
+      rule(true, "One run for the new tip", "After a batch lands, the workflows run once for the branch, not once per merge. Older runs still waiting are skipped."),
+      rule(true, "Conflicts stay out of the way", "A pull request that conflicts is dropped with the reason and the next one lands."),
+    ], ""),
+    f.tip ? h("div", { class: "bar" }, h("span", { class: "muted" }, "Latest run of a landed branch"), badge(f.tip.status),
+      h("a", { href: link("run", { repo, id: f.tip.id }) }, f.tip.workflow)) : null,
+    section("What would it take?", "a rough sum"),
+    h("section", { class: "panel form" },
+      h("div", { class: "bar" }, h("label", null, "Pull requests a day ", perDay), h("label", null, "Minutes per check run ", minutes)),
+      answer,
+      h("p", { class: "muted" }, "Small changes matter most: they conflict less, are quicker to review and are easier to undo. Hangar is git on one machine, so the very largest teams need more than this: ",
+        h("a", { href: "https://www.anthropic.com/engineering/redesigning-source-control", target: "_blank", rel: "noreferrer" }, "Anthropic describes replacing git"),
+        " to pass 30,000 merged changes a day.")),
+  ];
+}
+
 async function settingsView({ repo }) {
   const access = await api("access", { repo });
   const change = async (name, extra) => { await api(name, { repo, ...extra }, true); await render(); };
@@ -663,6 +826,7 @@ async function settingsView({ repo }) {
     panel(h("strong", null, "Visibility"), h("div", { class: "form" }, visibility,
       h("div", { class: "muted" }, "Internal: every account on this server can read it. Nothing is visible without signing in."))),
     panel(h("strong", null, `Owner: ${access.owner || "none"}`), form([["owner", "Move to user or organisation"]], "Move", (v) => change("set_owner", v))),
+    await protectionPanel(repo),
     await pagesPanel(repo),
     section("Collaborators", plural(access.collaborators.length, "person").replace("persons", "people")),
     rows(access.collaborators.map((c) => h("div", { class: "row" },
@@ -673,6 +837,7 @@ async function settingsView({ repo }) {
       add.prepend(role);
       return add;
     })(),
+    dangerPanel(repo),
   ];
 }
 
@@ -1038,7 +1203,7 @@ function drawAccount() {
 
 const VIEWS = {
   tokens: tokensView, orgs: orgsView, org: orgView,
-  projects: projectsView, board: boardView, settings: settingsView, packages: packagesView,
+  projects: projectsView, board: boardView, settings: settingsView, packages: packagesView, flow: flowView,
   forks: forksView, wiki: wikiView, wikiedit: wikiEditView,
   workspace: workspacesView, ws: workspaceView, wstools: workspaceToolsView,
   repos: reposView, code: codeView, commits: commitsView, commit: commitView, list: listView, item: itemView,
@@ -1062,6 +1227,7 @@ function drawTabs(view, params) {
     ["releases", "Releases", link("releases", { repo })],
     // Hosted repositories only; the server decides who may open them.
     ...(repo.includes("/") ? [] : [
+      ["flow", "Flow", link("flow", { repo })],
       ["wiki", "Wiki", link("wiki", { repo })],
       ["projects", "Projects", link("projects", { repo })],
       ["packages", "Packages", link("packages", { repo })],

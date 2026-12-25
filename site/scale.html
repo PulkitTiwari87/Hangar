@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="aurora">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hangar: thousands of pull requests a day</title>
+<meta name="description" content="What landing thousands of pull requests a day takes, what Hangar's merge queue does about it, and what it measured on one laptop.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Instrument+Sans:wght@400..700&display=swap" rel="stylesheet">
+<style>
+  /* The same three themes as the landing page. */
+  :root, [data-theme="aurora"] {
+    --bg: #05110f; --surface: #0b1f1c; --raised: #12302b; --ink: #effdf8; --muted: #9bc2b8;
+    --c1: #2ef2b4; --c2: #22d3ee; --c3: #b6f36a; --on: #032019; --term: #020a09;
+    color-scheme: dark;
+  }
+  [data-theme="candy"] {
+    --bg: #140a1e; --surface: #23122f; --raised: #341b45; --ink: #fff5fc; --muted: #c9aed3;
+    --c1: #ff6fd8; --c2: #ff9e6d; --c3: #a78bfa; --on: #25061c; --term: #0b0512;
+    color-scheme: dark;
+  }
+  [data-theme="daylight"] {
+    --bg: #f4fbf9; --surface: #ffffff; --raised: #e3f3ef; --ink: #08201c; --muted: #4a6a63;
+    --c1: #047a5b; --c2: #c02c80; --c3: #c2540f; --on: #ffffff; --term: #08201c;
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 400 1.0625rem/1.55 "Instrument Sans", "Segoe UI", system-ui, sans-serif; overflow-x: clip; }
+  h1, h2, h3, p, pre { margin: 0; }
+  h1, h2, h3, .brand, .big { font-family: "Bricolage Grotesque", "Segoe UI", system-ui, sans-serif; letter-spacing: -.035em; }
+  h1 { font-size: clamp(2.8rem, 7.5vw, 7rem); font-weight: 800; line-height: .94; text-wrap: balance; }
+  h2 { font-size: clamp(2rem, 4.4vw, 3.8rem); font-weight: 750; line-height: 1; text-wrap: balance; }
+  h3 { font-size: 1.45rem; font-weight: 700; line-height: 1.15; }
+  a { color: inherit; }
+  code, pre { font: 400 .875rem/1.75 ui-monospace, Consolas, monospace; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--term); color: #eafff8; border-radius: 16px; padding: 14px 18px; margin-top: auto; }
+  :focus-visible { outline: 3px solid var(--c2); outline-offset: 3px; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 0 clamp(16px, 4vw, 40px); }
+  section { padding-top: clamp(80px, 11vw, 150px); }
+  .sub { max-width: 52ch; margin-top: 20px; font-size: 1.25rem; color: var(--muted); }
+
+  .btn { display: inline-flex; align-items: center; border: 0; border-radius: 999px; cursor: pointer; font: 600 1rem/1 "Instrument Sans", system-ui, sans-serif; padding: 13px 20px; background: var(--raised); color: var(--ink); text-decoration: none; transition: transform .2s, filter .2s; }
+  .btn:hover { transform: translateY(-3px); filter: brightness(1.12); }
+  .btn.go { background: linear-gradient(100deg, var(--c1), var(--c2)); color: var(--on); }
+  nav { display: flex; align-items: center; gap: clamp(14px, 3vw, 34px); padding: 14px clamp(16px, 4vw, 40px); }
+  nav a.link { color: var(--muted); text-decoration: none; }
+  nav a.link:hover { color: var(--ink); }
+  .brand { font-size: 1.6rem; font-weight: 800; margin-right: auto; text-decoration: none; }
+
+  header { padding-top: clamp(48px, 8vw, 100px); }
+  .sum { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; margin-top: 44px; }
+  .card { background: var(--surface); border-radius: 24px; padding: clamp(22px, 3vw, 34px); min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+  .card p { color: var(--muted); }
+  .big { display: block; font-size: clamp(3rem, 8vw, 6rem); font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; background: linear-gradient(90deg, var(--c1), var(--c2), var(--c3)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  input[type="range"] { width: 100%; accent-color: var(--c1); }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 44px; }
+  .limits { display: grid; gap: 14px; max-width: 70ch; margin-top: 30px; color: var(--muted); }
+  .limits a { color: var(--ink); }
+  footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 120px; padding-bottom: 90px; color: var(--muted); font-size: .875rem; }
+
+  .themes { position: fixed; right: 14px; bottom: 14px; display: flex; gap: 6px; padding: 6px; border-radius: 999px; background: var(--surface); }
+  .themes button { border: 0; border-radius: 999px; padding: 8px 12px; cursor: pointer; background: transparent; color: var(--ink); font: 600 .875rem "Instrument Sans", system-ui, sans-serif; }
+  .themes button[aria-pressed="true"] { background: var(--raised); }
+
+  @media (max-width: 900px) { .sum, .grid { grid-template-columns: minmax(0, 1fr); } nav a.link { display: none; } }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; } }
+</style>
+</head>
+<body>
+<nav>
+  <a class="brand" href="index.html">Hangar</a>
+  <a class="link" href="index.html#features">Features</a>
+  <a class="link" href="index.html#faq">Questions</a>
+  <a class="btn go" href="index.html#run">Run it</a>
+</nav>
+
+<main class="wrap">
+  <header>
+    <h1>Thousands of pull requests a day</h1>
+    <p class="sub">Nobody can click Merge that often. This is what it takes, what Hangar does about it, and where Hangar stops.</p>
+    <div class="sum">
+      <div class="card">
+        <h3><label for="perDay">How many a day?</label></h3>
+        <span class="big" id="count">1,000</span>
+        <input type="range" id="perDay" min="0" max="100" value="50">
+        <p id="answer" aria-live="polite">One lands every 86 seconds, day and night. With 5 minutes of checks on each, 4 jobs have to run at once.</p>
+      </div>
+      <div class="card">
+        <h3>Measured on one laptop</h3>
+        <span class="big">300 in 74 s</span>
+        <p>The merge queue landing 300 pull requests, about a quarter of a second each. Windows 11, 20 threads, a tiny repository, no conflicts and no checks: it measures landing alone. A large repository will be slower, and checks take far longer than landing.</p>
+        <pre>python demo/bench.py</pre>
+      </div>
+    </div>
+  </header>
+
+  <section>
+    <h2>How to keep up</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Queue, don't click</h3>
+        <p>Queued pull requests land one after another as soon as they are allowed to. No one waits for the button, and no two merges race.</p>
+        <pre>hangar queue add my-project 12 13 14</pre>
+      </div>
+      <div class="card">
+        <h3>Guard the branch</h3>
+        <p>A protected branch changes only through pull requests, with the approvals and passing checks you ask for.</p>
+        <pre>hangar branch protect my-project main --checks</pre>
+      </div>
+      <div class="card">
+        <h3>Drop what cannot land</h3>
+        <p>A conflict, a failed check or a push after queueing takes a pull request out, with the reason. The rest carry on.</p>
+        <pre>hangar queue list my-project</pre>
+      </div>
+      <div class="card">
+        <h3>Test the tip once</h3>
+        <p>After a batch lands, the workflows run once for the new branch, not once for every merge. Older runs still waiting are skipped.</p>
+        <pre>hangar actions list my-project</pre>
+      </div>
+      <div class="card">
+        <h3>Check several at once</h3>
+        <p>Each job has its own container, so as many can run side by side as the machine can carry.</p>
+        <pre>hangar serve --jobs 4</pre>
+      </div>
+      <div class="card">
+        <h3>Keep changes small</h3>
+        <p>Small ones conflict less, are quicker to review and are easier to undo. Squashing keeps one commit per change.</p>
+        <pre>hangar queue add my-project 15 --squash</pre>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Where Hangar stops</h2>
+    <div class="limits">
+      <p>The queue does not test the combination of several pull requests before landing them. It tests the branch afterwards, so a bad pair is found after the fact.</p>
+      <p>Hangar is git, one database and one machine. It is built for a team, not for a company of thousands.</p>
+      <p>At the far end of the scale the tools change. <a href="https://www.anthropic.com/engineering/redesigning-source-control">Anthropic reports</a> going from about 2,500 merged changes a day in May 2026 to over 30,000 by September, and building its own version control system in place of git to get there.</p>
+    </div>
+  </section>
+
+  <footer><span>Self-hosted, version 0.2</span><a href="index.html">Back to Hangar</a></footer>
+</main>
+
+<div class="themes" role="group" aria-label="Colour theme">
+  <button type="button" data-pick="aurora" aria-pressed="true">Aurora</button>
+  <button type="button" data-pick="candy" aria-pressed="false">Candy</button>
+  <button type="button" data-pick="daylight" aria-pressed="false">Daylight</button>
+</div>
+
+<script>
+  const root = document.documentElement;
+  const picks = [...document.querySelectorAll("[data-pick]")];
+  function setTheme(name) {
+    if (!picks.some((b) => b.dataset.pick === name)) return;
+    root.dataset.theme = name;
+    picks.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.pick === name)));
+    try { localStorage.setItem("hangar-theme", name); } catch {}
+  }
+  picks.forEach((b) => b.addEventListener("click", () => setTheme(b.dataset.pick)));
+  let saved = null;
+  try { saved = localStorage.getItem("hangar-theme"); } catch {}
+  setTheme(new URLSearchParams(location.search).get("theme") || saved || "aurora");
+
+  // The slider runs from 10 to 100,000 a day, evenly by powers of ten.
+  const slider = document.getElementById("perDay");
+  function work() {
+    const n = Number((10 ** (1 + (4 * slider.value) / 100)).toPrecision(2));
+    const jobs = Math.max(1, Math.ceil((n * 5) / 1440));
+    const every = 86400 / n;
+    document.getElementById("count").textContent = n.toLocaleString("en");
+    slider.setAttribute("aria-valuetext", `${n.toLocaleString("en")} a day`);
+    document.getElementById("answer").textContent =
+      `One lands every ${every.toFixed(every < 10 ? 1 : 0)} seconds, day and night. With 5 minutes of checks on each, ${jobs.toLocaleString("en")} ${jobs === 1 ? "job has" : "jobs have"} to run at once.`;
+  }
+  slider.addEventListener("input", work);
+  work();
+</script>
+</body>
+</html>

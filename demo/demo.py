@@ -209,6 +209,26 @@ def seed(port):
         "dashboard.css": ".row { display: flex; }\n" * 12,
         "release.sh": "#!/bin/sh\necho release\n" * 6}, who="sam")
     git(tools, "push", "-q", "origin", "main")
+    # A protected branch with a merge queue, for the Flow tab. The server lands what is approved.
+    for name in ("priya", "sam"):
+        access.grant("toolkit", name, "write")
+    forge.protect("toolkit", "main", approvals=1)
+    for index, (branch, title, path, text) in enumerate((
+            ("lint", "Add a lint script", "lint.sh", "#!/bin/sh\necho lint\n"),
+            ("format", "Add a format script", "format.sh", "#!/bin/sh\necho format\n"),
+            ("links", "Check the links", "links.sh", "#!/bin/sh\necho links\n"),
+            ("quiet", "Quieter release script", "release.sh", "#!/bin/sh\ntrue\n"),
+            ("loud", "Louder release script", "release.sh", "#!/bin/sh\necho RELEASE\n"),
+            ("notes", "Explain the scripts", "NOTES.md", "Run them from the root.\n"))):
+        git(tools, "switch", "-q", "-C", branch, "main")
+        commit(tools, title, {path: text}, who="sam")
+        git(tools, "push", "-q", "origin", branch, who="sam")
+        author = forge.as_user("sam" if index % 2 else "priya")
+        number = author.create_pr("toolkit", title, branch, "main")["number"]
+        if branch != "notes":  # one is left waiting for an approval
+            forge.as_user("demo").comment("toolkit", "pr", number, "Looks right.", "approve")
+        forge.as_user("demo").queue_pr("toolkit", number)
+
     me = auth.user_for_token(token)
     for name in ("demo-service", "website"):
         access.star(me, name)

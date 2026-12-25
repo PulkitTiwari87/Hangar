@@ -9,7 +9,8 @@ A repository called `name` is hosted by you; `owner/name` is on GitHub (browsing
 ## What you get
 
 - **Hosting:** push, clone and fetch with ordinary `git`; files, commits and diffs; code search; branches and compare; tags and releases; forks; a wiki; each repository's languages and tools.
-- **Working together:** pull requests with comments, reviews and merge, issues with labels, project boards, stars, accounts, organisations and a role on each repository.
+- **Working together:** pull requests with comments on lines, reviews, merge or squash, issues with labels, project boards, stars, accounts, organisations and a role on each repository.
+- **Many pull requests:** protected branches, and a merge queue that lands what is ready without anyone clicking Merge.
 - **Actions:** your `.github/workflows`, run in Docker containers on your own machine.
 - **Your own folders:** commit, branch, sync, stash, merge, rebase, resolve conflicts, blame and bisect, with a copy kept before anything risky.
 - **Publishing:** packages (versioned files that never change) and Pages (a branch served as a web site).
@@ -18,9 +19,9 @@ A repository called `name` is hosted by you; `owner/name` is on GitHub (browsing
 
 No framework and no database server.
 
-Hangar is a working name, and this is version 0.2. **On its own it listens on your machine only.** It is not all of GitHub: there are no notifications, comments on diff lines, branch protection, webhooks or SSH. **Not tried yet:** a real reverse proxy and domain, the live Claude API from the workspace, and writing to real GitHub repositories; those are tested with stand-ins only.
+Hangar is a working name, and this is version 0.2. **On its own it listens on your machine only.** It is not all of GitHub: there are no notifications, webhooks or SSH. **Not tried yet:** a real reverse proxy and domain, the live Claude API from the workspace, and writing to real GitHub repositories; those are tested with stand-ins only.
 
-**Contents:** [Quick start](#quick-start) · [Sample data](#try-it-with-sample-data) · [Accounts](#accounts) · [Permissions](#permissions) · [Forks and wiki](#forks-and-wiki) · [Workspace](#workspace) · [Packages](#packages) · [Pages](#pages) · [Command line](#command-line) · [Actions](#actions) · [GitHub](#github) · [Claude](#claude) · [Backups](#where-data-lives) · [For other people](#running-it-for-other-people) · [Security](#security) · [Development](#development)
+**Contents:** [Quick start](#quick-start) · [Sample data](#try-it-with-sample-data) · [Accounts](#accounts) · [Permissions](#permissions) · [Forks and wiki](#forks-and-wiki) · [Review and protected branches](#review-and-protected-branches) · [Many pull requests](#many-pull-requests) · [Workspace](#workspace) · [Packages](#packages) · [Pages](#pages) · [Command line](#command-line) · [Actions](#actions) · [GitHub](#github) · [Claude](#claude) · [Backups](#where-data-lives) · [For other people](#running-it-for-other-people) · [Security](#security) · [Development](#development)
 
 ## Quick start
 
@@ -80,12 +81,12 @@ Each hosted repository has an **owner**, a user or an organisation, and is **pri
 | Role | May |
 |---|---|
 | read | browse, clone, open issues, comment, star |
-| write | also push, open and merge pull requests, review, release, run Actions, edit boards |
-| admin | also set visibility and collaborators |
+| write | also push, open, queue and merge pull requests, review, release, run Actions, edit boards |
+| admin | also set visibility, collaborators and protected branches |
 
 Closing or reopening an issue needs write access, even for the person who opened it.
 
-- A repository's owner is its admin and is the only one who can move it. Owners of an organisation are admins of its repositories; its members can read them. Anyone else gets a role only as a **collaborator**.
+- A repository's owner is its admin and is the only one who can move, rename or delete it. Owners of an organisation are admins of its repositories; its members can read them. Anyone else gets a role only as a **collaborator**.
 - **Server administrators (`user add --admin`) can read and change everything**, private repositories included.
 - Removing an organisation's last owner with `hangar user remove` leaves it without one; a server administrator can add another.
 - A repository with no owner is for server administrators only. That is every repository made before this version, and any made with `hangar repo create` without `--owner`. **After upgrading, give them owners**, or other accounts lose sight of them:
@@ -122,7 +123,7 @@ In the GUI, use **Fork** on the code page, then **Open a pull request to it** fr
 
 - You need write access to the fork and read access to the parent to open a pull request from it.
 - What you push to that branch later appears in the open pull request. A merge in the GUI is refused if the branch moved since the page was loaded; `hangar pr merge` takes whatever is newest.
-- An approval is not tied to a commit, so it still shows after more is pushed.
+- An approval still shows after more is pushed, but a protected branch counts only approvals of the current commit.
 - Removing someone's access to the parent does not stop their pushes reaching a pull request they already opened. Close it.
 - To try a pull request before merging it: `git fetch origin refs/pull/3/head`.
 - A pull request from a fork never starts Actions. **Merging it does**, if they are on: read the diff first, `.github/workflows` included.
@@ -137,6 +138,40 @@ hangar wiki list my-project | show my-project Home | history my-project Home | d
 ```
 
 Pages are edited in the GUI or with these commands; git cannot fetch or push them through the server.
+
+## Review and protected branches
+
+On a pull request's page, the **+** beside a line of the diff comments on that line. If the line later changes, the comment moves to a list of its own instead of pointing at the wrong code.
+
+A **protected branch** changes only by merging a pull request: pushes to it are refused for everyone, administrators included. It can also ask for approvals from people other than the author, and for passing checks.
+
+```
+hangar pr comment my-project 3 -b "Why twice?" --file src/app.py --line 12
+hangar pr merge my-project 3 --squash                # one new commit instead of a merge commit
+hangar branch protect my-project main --approvals 1 --checks
+hangar branch rules my-project | unprotect my-project main
+```
+
+- Pull requests from forks never run Actions, so a branch that requires checks cannot take them.
+- Protection covers pushes over HTTP and merges in Hangar. Writing to the repository's folder on disk goes round it.
+
+**Rename and delete** are under **Settings**, or `hangar repo rename OLD NEW` and `hangar repo delete NAME --yes`. Clones keep the old address until you run `git remote set-url`. Deleting removes the repository's issues, pull requests, packages and site, and moves the git folder to `trash/` in the data folder.
+
+## Many pull requests
+
+Queue a pull request instead of merging it, and `hangar serve` lands it as soon as it is allowed to: the **Flow** tab, **Merge when ready** on the pull request, or:
+
+```
+hangar queue add my-project 12 13 14 [--squash]
+hangar queue list my-project | remove my-project 13
+hangar serve --jobs 4                                # four Actions runs at once
+```
+
+- One that is waiting for an approval or a check stays in the queue. One that conflicts, fails its checks, or is pushed to after it was queued is dropped, with the reason.
+- After a batch lands, the workflows run **once** for the new branch, not once per merge. Older runs of that branch still waiting are skipped.
+- The queue does not test several pull requests together **before** landing them: a bad pair shows up in that run afterwards.
+
+`python demo/bench.py` measures landing on your machine. On a Windows 11 laptop with 20 threads it landed 300 pull requests in 74 seconds, in a tiny repository with no conflicts and no checks. Hangar is git on one machine; [at far larger scales](https://www.anthropic.com/engineering/redesigning-source-control) teams have replaced git itself.
 
 ## Workspace
 
@@ -212,13 +247,15 @@ hangar pages status demo | disable demo
 The CLI works directly on your data; `hangar serve` does not need to be running, and no sign-in is needed.
 
 ```
-hangar repo create|list|view|clone|fork
+hangar repo create|list|view|clone|fork|rename|delete
 hangar browse REPO [PATH] [--ref BRANCH]
 hangar log REPO [--ref BRANCH] [-n 20]
 hangar show REPO SHA
 
 hangar pr create REPO -t "Title" --head my-branch [--base main] [-b "Description"]
 hangar pr list|view|diff|comment|approve|request-changes|merge|close|reopen REPO [NUMBER]
+hangar branch protect|unprotect|rules REPO [BRANCH]
+hangar queue add|list|remove REPO [NUMBER ...]
 hangar pr summarize|review REPO NUMBER [--post]
 
 hangar issue create REPO -t "Title" [-l bug]
@@ -255,7 +292,7 @@ A job's container:
 - sees none of your files or environment variables, and runs as an unprivileged user on a read-only system: only `/workspace` and `/tmp` can be written
 - is limited to 2 GB of memory, 2 processors, 512 processes and 30 minutes
 
-The image is `python:3.12-slim`, which has Python and bash but no `git`. To use another, set `HANGAR_ACTIONS_IMAGE` where Hangar runs and `docker pull` it first; it needs `bash` and `tar`. Workflows cannot choose it, `runs-on` is ignored, and Hangar never downloads an image itself. Jobs run one at a time.
+The image is `python:3.12-slim`, which has Python and bash but no `git`. To use another, set `HANGAR_ACTIONS_IMAGE` where Hangar runs and `docker pull` it first; it needs `bash` and `tar`. Workflows cannot choose it, `runs-on` is ignored, and Hangar never downloads an image itself. Jobs run one at a time unless you start the server with `--jobs`.
 
 Repositories that already had Actions on before this version now need Docker running and the image downloaded, and workflows that used your own tools, `git` or the network will fail. On Linux, the account that runs Hangar needs access to Docker, which amounts to root on that machine.
 
@@ -309,7 +346,7 @@ The server listens on `127.0.0.1` only and has no TLS of its own. Do not expose 
 
 ## Landing page
 
-`site/index.html` is a standalone page with screenshots in `site/assets/`. Every push to `main` publishes it to GitHub Pages (`.github/workflows/pages.yml`), once Pages is turned on under the repository's Settings > Pages > Source: **GitHub Actions**. It also works opened straight from disk. It loads two fonts from Google Fonts and has a picker for three colour themes (Aurora, Candy, Daylight).
+`site/index.html` is a standalone page with screenshots in `site/assets/`, and `site/scale.html` explains the merge queue. Every push to `main` publishes it to GitHub Pages (`.github/workflows/pages.yml`), once Pages is turned on under the repository's Settings > Pages > Source: **GitHub Actions**. Both also work opened straight from disk. They load two fonts from Google Fonts and have a picker for three colour themes (Aurora, Candy, Daylight).
 
 ## Development
 

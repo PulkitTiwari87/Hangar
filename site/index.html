@@ -111,6 +111,7 @@
   .wide { grid-column: span 7; }
   .slim { grid-column: span 5; }
   .third { grid-column: span 4; }
+  .full { grid-column: span 12; }
   .art { height: 130px; margin-top: auto; border-radius: 16px; background: var(--bg); padding: 16px; display: grid; align-content: center; gap: 10px; overflow: hidden; }
   .bar { height: 12px; border-radius: 99px; background: linear-gradient(90deg, var(--c1), var(--c2)); transform-origin: left; animation: grow 3s ease-in-out infinite; }
   .bar:nth-child(2) { animation-delay: .35s; width: 80%; }
@@ -173,7 +174,7 @@
   @media (max-width: 900px) {
     nav a.link { display: none; }
     .demo, .run, .faq { grid-template-columns: minmax(0, 1fr); }
-    .wide, .slim, .third { grid-column: span 12; }
+    .wide, .slim, .third, .full { grid-column: span 12; }
     .parts { grid-template-columns: 1fr 1fr; }
     .themes span { display: none; }
   }
@@ -201,6 +202,7 @@
   <a class="brand" href="#top">Hangar</a>
   <a class="link" href="#merge">How it works</a>
   <a class="link" href="#features">Features</a>
+  <a class="link" href="scale.html">At scale</a>
   <a class="link" href="#faq">Questions</a>
   <a class="btn go" href="#run">Run it</a>
 </nav>
@@ -225,6 +227,7 @@
     <code>hangar pr create demo-service -t "Add retry" --head feature/retry</code>
     <code>hangar actions run demo-service</code>
     <code>hangar pr merge demo-service 1</code>
+    <code>hangar queue add demo-service 2 3 4</code>
     <code>hangar search demo-service fetch</code>
     <code>hangar release create demo-service v1.0.0</code>
   </div></div>
@@ -265,7 +268,7 @@
       <h2 class="rise-in">Small app, full loop</h2>
       <div class="bento">
         <div class="card spot wide rise-in"><h3>Ordinary git</h3><p>Clone, fetch and push over HTTP with the git you already have.</p><div class="art" aria-hidden="true"><i class="bar"></i><i class="bar"></i><i class="bar"></i></div></div>
-        <div class="card spot slim rise-in" style="--d:.08s"><h3>Review and merge</h3><p>Diffs, comments, verdicts and a real merge commit.</p><div class="art lines" aria-hidden="true"><code>- return get(url)</code><code>+ for attempt in range(tries):</code><code>+     return get(url)</code></div></div>
+        <div class="card spot slim rise-in" style="--d:.08s"><h3>Review and merge</h3><p>Comments on lines, approvals, protected branches, and a merge commit or a squash.</p><div class="art lines" aria-hidden="true"><code>- return get(url)</code><code>+ for attempt in range(tries):</code><code>+     return get(url)</code></div></div>
         <div class="card spot third rise-in"><h3>Actions at home</h3><p>Runs the run steps in .github/workflows, each job in a Docker container. Off until you turn it on.</p><div class="art checks" aria-hidden="true"><span><i></i>checkout</span><span><i></i>test</span></div></div>
         <div class="card spot third rise-in" style="--d:.08s"><h3>Find it fast</h3><p>Code search, compare, tags, releases and each repository's tech stack.</p><div class="art" aria-hidden="true"><span class="type">&gt; <b>def fetch(url</b></span></div></div>
         <div class="card spot third rise-in" style="--d:.16s"><h3>GitHub too</h3><p>Type owner/name to use the same screens on github.com.</p><div class="art orbit" aria-hidden="true"><b></b><u></u><u></u><u></u></div></div>
@@ -273,6 +276,7 @@
         <div class="card spot slim rise-in" style="--d:.08s"><h3>Two ways in</h3><p>Everything from the hangar command, or from the web GUI in your browser.</p><div class="art" aria-hidden="true"><code>hangar pr list demo-service</code><code>http://127.0.0.1:8470</code></div></div>
         <div class="card spot wide rise-in"><h3>Your own folders too</h3><p>Commit, branch, stash, merge, rebase and fix conflicts in any working copy. Risky steps keep a copy you can restore.</p><div class="art" aria-hidden="true"><code>hangar workspace status</code><code>hangar workspace backups</code></div></div>
         <div class="card spot slim rise-in" style="--d:.08s"><h3>Packages and Pages</h3><p>Publish versioned files, or serve a branch as a web site.</p><div class="art" aria-hidden="true"><code>hangar pages enable my-project</code></div></div>
+        <a class="card spot full rise-in" href="scale.html"><h3>Thousands of pull requests a day</h3><p>A merge queue lands what is ready and tests the branch once per batch. See what that takes, and what it measured.</p></a>
       </div>
     </section>
 
@@ -325,7 +329,7 @@ hangar serve</code></pre></div></div>
       <div class="faq">
         <div class="card spot rise-in"><h3>Can my team log in?</h3><p>Yes: accounts, organisations and a role on each repository. On its own, Hangar listens on your machine only. To let them in from theirs, put a proxy with HTTPS in front; the guide is in docs/deploy.md, and that setup has not yet been tried on a real domain.</p></div>
         <div class="card spot rise-in" style="--d:.08s"><h3>Are Actions safe?</h3><p>Each job runs in a Docker container with no network, none of your files and none of your tokens. A container is not a perfect wall, so Actions are off until you turn them on.</p></div>
-        <div class="card spot rise-in"><h3>Is this all of GitHub?</h3><p>No. Forks, wikis, stars, projects, organisations, packages and Pages are here. Notifications, comments on diff lines, branch protection, webhooks and SSH are not.</p></div>
+        <div class="card spot rise-in"><h3>Is this all of GitHub?</h3><p>No. Forks, wikis, stars, projects, organisations, packages, Pages, comments on diff lines, protected branches and a merge queue are here. Notifications, webhooks and SSH are not.</p></div>
         <div class="card spot rise-in" style="--d:.08s"><h3>Where is my code?</h3><p>In the .hangar folder in your home directory: bare git repositories, package files and one database. <code>hangar backup</code> copies all of it.</p></div>
       </div>
     </section>

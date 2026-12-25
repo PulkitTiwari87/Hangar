@@ -209,13 +209,14 @@ class GitHubForge:
                           {"title": title, "body": body or "", "labels": list(labels)})
         return self.get_item(repo, "issue", data["number"])
 
-    def comment(self, repo, kind, number, body="", verdict=None):
+    def comment(self, repo, kind, number, body="", verdict=None, sha=None):
         path, number = self._repo(repo), int(number)
         if verdict:
             if kind != "pr" or verdict not in _VERDICT_EVENTS:
                 raise HangarError(f"invalid verdict: {verdict}")
             self._call(f"{path}/pulls/{number}/reviews", "POST",
-                       {"event": _VERDICT_EVENTS[verdict], "body": body or ""})
+                       {"event": _VERDICT_EVENTS[verdict], "body": body or "",
+                        **({"commit_id": sha} if sha else {})})
         else:
             if not (body or "").strip():
                 raise HangarError("body is required")
@@ -228,8 +229,11 @@ class GitHubForge:
         self._call(f"{self._repo(repo)}/issues/{int(number)}", "PATCH", {"state": state})
         return self.get_item(repo, kind, number)
 
-    def merge_pr(self, repo, number, sha=None):
-        self._call(f"{self._repo(repo)}/pulls/{int(number)}/merge", "PUT", {"sha": sha} if sha else {})
+    def merge_pr(self, repo, number, sha=None, method="merge"):
+        if method not in ("merge", "squash"):
+            raise HangarError("the merge method is merge or squash")
+        body = {**({"sha": sha} if sha else {}), **({"merge_method": method} if method == "squash" else {})}
+        self._call(f"{self._repo(repo)}/pulls/{int(number)}/merge", "PUT", body)
         return self.get_item(repo, "pr", number)
 
     # GitHub Actions

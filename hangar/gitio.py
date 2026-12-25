@@ -211,7 +211,7 @@ def fetch(git_dir, source, branch, ref):
         str(source), f"+refs/heads/{check_ref(branch)}:{ref}")
 
 
-def merge(git_dir, base, head_sha, message, identity):
+def merge(git_dir, base, head_sha, message, identity, squash=False):
     """Merge a commit into branch `base` without a working tree. Returns the merge sha."""
     base_sha = resolve(git_dir, "refs/heads/" + check_ref(base))
     head_sha = resolve(git_dir, head_sha)
@@ -221,11 +221,13 @@ def merge(git_dir, base, head_sha, message, identity):
     if code:
         raise HangarError(f"merge conflict with {base}; resolve it on the branch and push again", 409)
     tree_sha = out.decode().split("\n", 1)[0]
+    if squash and tree_sha == text(git_dir, "rev-parse", base_sha + "^{tree}").strip():
+        raise HangarError(f"nothing to merge: {base} already has these changes")
     name, email = identity
     env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
            "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}
-    merge_sha = text(git_dir, "commit-tree", tree_sha, "-p", base_sha, "-p", head_sha,
-                     "-m", message, env=env).strip()
+    parents = ["-p", base_sha] if squash else ["-p", base_sha, "-p", head_sha]
+    merge_sha = text(git_dir, "commit-tree", tree_sha, *parents, "-m", message, env=env).strip()
     # Compare-and-swap: fails if base moved since we read it.
     run(git_dir, "update-ref", f"refs/heads/{base}", merge_sha, base_sha)
     return merge_sha

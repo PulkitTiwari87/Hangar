@@ -535,10 +535,14 @@ def run_queued(forge, timeout=None):
         execute(forge, run_id, timeout)
 
 
-def worker(forge, stop):
-    """Run queued work until `stop` is set. Started by `hangar serve`."""
+def recover(forge):
+    """Mark what was running when the server last stopped. Once, before any worker starts."""
     with forge._db(write=True) as db:
         db.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
+
+
+def worker(forge, stop):
+    """Run queued work until `stop` is set. `hangar serve` starts one or more."""
     while not stop.is_set():
         try:
             run_queued(forge)

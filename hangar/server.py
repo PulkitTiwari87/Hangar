@@ -20,12 +20,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
-from . import actions, forge_for, gitio
+from . import actions, flow, forge_for, gitio
 from .access import VISIBILITIES, Access
 from .auth import SESSION_DAYS, Auth
 from .gitio import HangarError
 from .local import LocalForge
 from .pages import SITE
+from .review import protection_options, pushed_refs
 from .workspace import Workspaces
 
 WEB = Path(__file__).parent / "web"
@@ -56,9 +57,19 @@ API = {
     "create_repo": ("POST", "create_repo", ("name", "description", "owner", "visibility"), "any"),
     "create_pr": ("POST", "create_pr", ("repo", "title", "head", "base", "body"), "write"),
     "create_issue": ("POST", "create_issue", ("repo", "title", "body", "labels"), "read"),
-    "comment": ("POST", "comment", ("repo", "kind", "number", "body", "verdict"), "read"),
+    "comment": ("POST", "comment", ("repo", "kind", "number", "body", "verdict", "sha"), "read"),
+    "line_comment": ("POST", "line_comment",
+                     ("repo", "number", "path", "side", "line", "body", "sha"), "read"),
+    "protections": ("GET", "protections", ("repo",), "read"),
+    "flow": ("GET", "flow", ("repo",), "read"),
+    "queue_pr": ("POST", "queue_pr", ("repo", "number", "method", "sha"), "write"),
+    "dequeue_pr": ("POST", "dequeue_pr", ("repo", "number"), "write"),
+    "protect": ("POST", "protect", ("repo", "branch", "approvals", "checks"), "admin"),
+    "unprotect": ("POST", "unprotect", ("repo", "branch"), "admin"),
+    "delete_repo": ("POST", None, ("repo", "confirm"), "admin"),
+    "rename_repo": ("POST", None, ("repo", "new_name"), "admin"),
     "set_state": ("POST", "set_state", ("repo", "kind", "number", "state"), "write"),
-    "merge_pr": ("POST", "merge_pr", ("repo", "number", "sha"), "write"),
+    "merge_pr": ("POST", "merge_pr", ("repo", "number", "sha", "method"), "write"),
     # Also needs write on the fork: see _api.
     "create_fork_pr": ("POST", "create_fork_pr",
                        ("repo", "title", "head_repo", "head", "base", "body"), "read"),
@@ -516,6 +527,15 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if name == "access":
             return access.describe(repo)
+        if name in ("delete_repo", "rename_repo"):
+            # As with moving it: an admin collaborator manages a repository but cannot take it.
+            if not user["admin"] and not access.owns(user, repo):
+                raise HangarError("only an owner can delete or rename a repository", 403)
+            forge = self.server.local
+            if name == "delete_repo":
+                forge.delete_repo(repo, params.get("confirm"))  # where it went stays on the server
+                return {}
+            return {"name": forge.rename_repo(repo, params.get("new_name"))["name"]}
         if name == "set_owner":
             # A collaborator with the admin role manages a repository but cannot take it.
             if not user["admin"] and not access.owns(user, repo):
@@ -649,10 +669,19 @@ class Handler(BaseHTTPRequestHandler):
                         plain.write(chunk)
                 request = plain
             request.seek(0)
-            before = gitio.refs(directory) if action == "git-receive-pack" else None
+            protect = []
+            before = None
+            if action == "git-receive-pack":
+                before = gitio.refs(directory)
+                rules = self.server.local.protections(repo)
+                if rules:  # added here only: hiding the branch earlier would resend its history
+                    protect = protection_options(rules, pushed_refs(request))
+                    request.seek(0)
+                    # Python may have only moved within its own buffer; git reads the file itself.
+                    os.lseek(request.fileno(), 0, os.SEEK_SET)
             proc = subprocess.Popen(
                 ["git", "-c", "receive.fsckObjects=true", "-c", f"receive.maxInputSize={limit}",
-                 *HIDDEN_REFS, action[4:], "--stateless-rpc", str(directory)],
+                 *HIDDEN_REFS, *protect, action[4:], "--stateless-rpc", str(directory)],
                 stdin=request, stdout=subprocess.PIPE, env=env)
             try:
                 self.send_response(200)
@@ -735,10 +764,28 @@ def make_server(port=8470, local=None, quiet=False, url=None, pages_url=None):
     return server
 
 
-def serve(port=8470, url=None, pages_url=None):
+def may_land(server):
+    """Whether whoever queued a pull request may still merge it."""
+    def allowed(name, repo):
+        try:
+            with server.local._db() as db:
+                user = server.auth._user(db, name)
+            server.access.require(user, repo, "write")
+        except HangarError:
+            return False
+        return True
+    return allowed
+
+
+def serve(port=8470, url=None, pages_url=None, jobs=1):
+    """`jobs` is how many Actions runs may go on at once."""
     with make_server(port, url=url, pages_url=pages_url) as server:
         stop = threading.Event()
-        threading.Thread(target=actions.worker, args=(server.local, stop), daemon=True).start()
+        actions.recover(server.local)
+        for _ in range(jobs):
+            threading.Thread(target=actions.worker, args=(server.local, stop), daemon=True).start()
+        threading.Thread(target=flow.lander, args=(server.local, stop, may_land(server)),
+                         daemon=True).start()
         local = f"http://127.0.0.1:{server.server_address[1]}"
         print(f"Hangar is at {server.public or local}  (Ctrl+C to stop)")
         if server.public:

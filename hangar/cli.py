@@ -53,6 +53,13 @@ def show_item(item):
     for c in item.get("comments", []):
         verdict = f" [{c['verdict']}]" if c.get("verdict") else ""
         print(f"\n-- {clean(c['author'])}{verdict} {c['created']}\n{clean(c['body'])}")
+    for c in item.get("line_comments", []):
+        old = " (before the change)" if c["side"] == "old" else ""
+        moved = " (outdated)" if c["outdated"] else ""
+        print(f"\n-- {clean(c['author'])} on {clean(c['path'])}:{c['line']}{old}{moved}\n"
+              f"   {clean(c['text'])}\n{clean(c['body'])}")
+    if item.get("merge_blocked"):
+        print("\nCannot be merged yet: " + clean(item["merge_blocked"]))
 
 
 def emit(args, result, render):
@@ -66,8 +73,10 @@ def emit(args, result, render):
 
 def cmd_serve(args):
     from .server import serve
+    if args.jobs < 1:
+        raise HangarError("--jobs is at least 1")
     serve(args.port, args.url or os.environ.get("HANGAR_URL"),
-          args.pages_url or os.environ.get("HANGAR_PAGES_URL"))
+          args.pages_url or os.environ.get("HANGAR_PAGES_URL"), args.jobs)
 
 
 def _home():
@@ -447,6 +456,20 @@ def cmd_repo(args):
             f"Created {r['name']}\n  git remote add origin http://127.0.0.1:8470/{r['name']}.git\n"
             f"  git push -u origin {r['default_branch']}\n"
             "  (with `hangar serve` running; change 8470 if you use another port)"))
+    elif args.action in ("delete", "rename"):
+        if "/" in args.name:
+            raise HangarError("delete or rename GitHub repositories on github.com")
+        forge = forge_for(None)
+        if args.action == "rename":
+            forge.rename_repo(args.name, args.new_name)
+            print(f"Renamed to {args.new_name}. Clones must be pointed at the new address:\n"
+                  f"  git remote set-url origin http://127.0.0.1:8470/{args.new_name}.git")
+        elif not args.yes:
+            raise HangarError(f"this removes {args.name} with its issues and pull requests; "
+                              "add --yes to go ahead")
+        else:
+            kept = forge.delete_repo(args.name, args.name)["kept"]
+            print(f"Deleted {args.name}. Its git folder was moved to {kept}")
     elif args.action == "list":
         forge = forge_for("github/" if args.github else None)
         emit(args, forge.list_repos(),
@@ -540,12 +563,20 @@ def cmd_item(args):
         result = ai.run(forge, repo, number, action, post=args.post)
         return emit(args, result, lambda r: print(clean(r["text"])))
     if action == "merge":
-        item = forge.merge_pr(repo, number)
+        item = forge.merge_pr(repo, number, method="squash" if args.squash else "merge")
     elif action in ("close", "reopen"):
         item = forge.set_state(repo, kind, number, "closed" if action == "close" else "open")
     else:
         verdict = {"approve": "approve", "request-changes": "request_changes"}.get(action)
-        item = forge.comment(repo, kind, number, body=args.body, verdict=verdict)
+        if getattr(args, "file", None):
+            if "/" in repo:
+                raise HangarError("comments on lines work for hosted repositories only")
+            if args.line is None:
+                raise HangarError("say which line with --line")
+            item = forge.line_comment(repo, number, args.file, "old" if args.old else "new",
+                                      args.line, args.body)
+        else:
+            item = forge.comment(repo, kind, number, body=args.body, verdict=verdict)
     emit(args, item, lambda i: print(f"#{i['number']} {action}: done ({i['state']})"))
 
 
@@ -652,6 +683,44 @@ def cmd_pages(args):
     emit(args, settings, show)
 
 
+def cmd_branch(args):
+    if "/" in args.repo:
+        raise HangarError("protect branches of GitHub repositories on github.com")
+    forge = forge_for(args.repo)
+    if args.action == "protect":
+        rules = forge.protect(args.repo, args.branch, args.approvals, args.checks)
+    elif args.action == "unprotect":
+        rules = forge.unprotect(args.repo, args.branch)
+    else:
+        rules = forge.protections(args.repo)
+    emit(args, rules, lambda rs: table(rs, "branch", "approvals", "checks"))
+
+
+def cmd_queue(args):
+    if "/" in args.repo:
+        raise HangarError("the merge queue works for hosted repositories only")
+    forge = forge_for(args.repo)
+    if args.action == "add":
+        method = "squash" if args.squash else "merge"
+        refused = 0
+        for number in args.number:
+            try:
+                forge.queue_pr(args.repo, number, method)
+                print(f"Queued #{number}")
+            except HangarError as error:  # one bad number must not stop the rest
+                print(f"#{number}: {error}", file=sys.stderr)
+                refused += 1
+        print("A running `hangar serve` lands them.")
+        return 1 if refused else 0
+    if args.action == "remove":
+        forge.dequeue_pr(args.repo, args.number)
+        print(f"Removed #{args.number} from the queue")
+        return
+    entries = [{**e, "state": state} for state in ("waiting", "dropped")
+               for e in forge.merge_queue(args.repo, state)]
+    emit(args, entries, lambda es: table(es, "number", "title", "state", "reason"))
+
+
 def cmd_release(args):
     forge = forge_for(args.repo)
     if args.action == "create":
@@ -681,7 +750,8 @@ def build_parser():
     add(commands, "serve", cmd_serve, "start the web GUI and git server",
         arg("--port", type=int, default=8470),
         arg("--url", help="the public https address, when a proxy is in front"),
-        arg("--pages-url", help="a separate domain for Pages, with --url"))
+        arg("--pages-url", help="a separate domain for Pages, with --url"),
+        arg("--jobs", type=int, default=1, help="Actions runs that may go on at once"))
     add(commands, "backup", cmd_backup, "copy everything into an empty folder", arg("directory"))
     add(commands, "restore", cmd_backup, "put a backup into an empty HANGAR_HOME",
         arg("directory"))
@@ -706,6 +776,24 @@ def build_parser():
         arg("name"), arg("-d", "--description", default=""),
         arg("--owner", help="user or organisation that owns it"),
         arg("--internal", action="store_true", help="readable by every account (needs --owner)"))
+    add(repo, "delete", cmd_repo, "delete a repository", arg("name"),
+        arg("--yes", action="store_true", help="really do it"))
+    add(repo, "rename", cmd_repo, "give a repository a new name", arg("name"), arg("new_name"))
+
+    branch = commands.add_parser("branch", help="protected branches").add_subparsers(
+        dest="action", required=True)
+    add(branch, "protect", cmd_branch, "change it only through pull requests", arg("repo"),
+        arg("branch"), arg("--approvals", type=int, default=0, help="approvals a merge needs"),
+        arg("--checks", action="store_true", help="and passing Actions runs"))
+    add(branch, "unprotect", cmd_branch, "lift the protection", arg("repo"), arg("branch"))
+    add(branch, "rules", cmd_branch, "list protected branches", arg("repo"))
+
+    queue = commands.add_parser("queue", help="land many pull requests").add_subparsers(
+        dest="action", required=True)
+    add(queue, "add", cmd_queue, "land these when they are ready", arg("repo"),
+        arg("number", type=int, nargs="+"), arg("--squash", action="store_true"))
+    add(queue, "list", cmd_queue, "what is waiting and what was dropped", arg("repo"))
+    add(queue, "remove", cmd_queue, "take one out", arg("repo"), arg("number", type=int))
 
     org = commands.add_parser("org", help="organisations").add_subparsers(dest="action", required=True)
     add(org, "create", cmd_org, "create one", arg("org"), arg("--owner", required=True))
@@ -890,7 +978,10 @@ def build_parser():
             create += [arg("-l", "--label", action="append", default=[])]
         add(sub, "create", cmd_item, "open one", *create, kind=kind)
         add(sub, "view", cmd_item, "show one with comments", repo_arg, number, kind=kind)
-        add(sub, "comment", cmd_item, "comment", repo_arg, number, body, kind=kind)
+        on_line = [] if kind != "pr" else [
+            arg("--file", help="comment on a line of this file's changes"), arg("--line", type=int),
+            arg("--old", action="store_true", help="the line as it was before the change")]
+        add(sub, "comment", cmd_item, "comment", repo_arg, number, body, *on_line, kind=kind)
         add(sub, "close", cmd_item, "close", repo_arg, number, kind=kind)
         add(sub, "reopen", cmd_item, "reopen", repo_arg, number, kind=kind)
         if kind == "pr":
@@ -898,7 +989,8 @@ def build_parser():
             add(sub, "approve", cmd_item, "approve", repo_arg, number, body, kind=kind)
             add(sub, "request-changes", cmd_item, "request changes",
                 repo_arg, number, body, kind=kind)
-            add(sub, "merge", cmd_item, "merge", repo_arg, number, kind=kind)
+            add(sub, "merge", cmd_item, "merge", repo_arg, number,
+                arg("--squash", action="store_true", help="as one new commit"), kind=kind)
             post = arg("--post", action="store_true", help="also post it as a comment")
             add(sub, "summarize", cmd_item, "Claude summary (sends the diff to Anthropic)",
                 repo_arg, number, post, kind=kind)
