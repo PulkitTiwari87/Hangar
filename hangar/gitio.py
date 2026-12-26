@@ -22,6 +22,10 @@ class HangarError(Exception):
         self.status = status
 
 
+class CannotMerge(HangarError):
+    """These two will not merge however often it is tried."""
+
+
 def check_name(name):
     if (not isinstance(name, str) or not _NAME.fullmatch(name) or ".." in name
             or name.endswith((".", ".git")) or _RESERVED.fullmatch(name)):
@@ -216,13 +220,15 @@ def merge(git_dir, base, head_sha, message, identity, squash=False):
     base_sha = resolve(git_dir, "refs/heads/" + check_ref(base))
     head_sha = resolve(git_dir, head_sha)
     if run(git_dir, "merge-base", "--is-ancestor", head_sha, base_sha, ok=(0, 1))[0] == 0:
-        raise HangarError(f"nothing to merge: {base} already contains these commits")
+        raise CannotMerge(f"nothing to merge: {base} already contains these commits")
     code, out = run(git_dir, "merge-tree", "--write-tree", base_sha, head_sha, ok=(0, 1))
     if code:
-        raise HangarError(f"merge conflict with {base}; resolve it on the branch and push again", 409)
+        if not out:  # a conflict still names the tree it made; a killed git says nothing
+            raise HangarError("git stopped before it could merge")
+        raise CannotMerge(f"merge conflict with {base}; resolve it on the branch and push again", 409)
     tree_sha = out.decode().split("\n", 1)[0]
     if squash and tree_sha == text(git_dir, "rev-parse", base_sha + "^{tree}").strip():
-        raise HangarError(f"nothing to merge: {base} already has these changes")
+        raise CannotMerge(f"nothing to merge: {base} already has these changes")
     name, email = identity
     env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
            "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email}

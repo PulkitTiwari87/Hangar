@@ -1,15 +1,17 @@
 """Deleting and renaming repositories, squash merges, comments on lines, branch protection and
 the merge queue."""
 
+import base64
 import contextlib
 import json
 import sqlite3
 import subprocess
 import threading
 import unittest
+from unittest import mock
 from urllib.parse import urlencode
 
-from hangar import actions, flow
+from hangar import actions, flow, gitio
 from hangar.local import LocalForge
 from hangar.server import may_land
 from test_hosting import git
@@ -132,8 +134,18 @@ class Rename(Manage):
         for name, expected in (("other", 409), ("OTHER", 409), ("../x", 400), ("a b", 400), ("", 400)):
             self.assertEqual(self.call("rename_repo", repo="demo", new_name=name)[0], expected, name)
         self.assertEqual(self.call("rename_repo", "writer", repo="demo", new_name="x")[0], 403)
+        owner = self.server.access.describe("demo")["owner"]
         self.ok("rename_repo", repo="demo", new_name="Demo")  # only the case
         self.assertEqual(self.ok("repo", "writer", repo="Demo")["name"], "Demo")
+        self.assertEqual(self.server.access.describe("Demo")["owner"], owner)
+
+    def test_changing_only_the_case_never_lands_on_another_repository(self):
+        if (self.forge.repos / "DEMO.git").exists():
+            self.skipTest("this file system ignores case")
+        self.forge.create_repo("Demo")
+        self.server.access.set_owner("Demo", "reader")
+        self.assertEqual(self.call("rename_repo", repo="demo", new_name="Demo")[0], 409)
+        self.assertEqual(self.server.access.describe("Demo")["owner"], "reader")
 
     def test_command_line(self):
         self.run_cli("repo", "rename", "demo", "app")
@@ -245,6 +257,26 @@ class Protection(Manage):
         git(self.work, "push", "-q", "origin", "main:spare")  # other branches are free
         self.ok("unprotect", repo="demo", branch="main")
         git(self.work, "push", "-q", "origin", "main")
+
+    def test_a_handmade_push_with_capital_ids_is_refused_too(self):
+        old = self.tip("feature")
+        line = f"{old.upper()} {'0' * 40} refs/heads/feature\0 report-status\n".encode()
+
+        headers = {"Content-Type": "application/x-git-receive-pack-request",
+                   "Authorization": "Basic " + base64.b64encode(f"tester:{self.token}".encode()).decode()}
+
+        def delete():
+            status, _, body = self.send(
+                "POST", "/demo.git/git-receive-pack", None,
+                b"%04x" % (len(line) + 4) + line + b"0000", headers)
+            self.assertEqual(status, 200, body)
+            return "refs/heads/feature" in git(self.forge.path("demo"), "for-each-ref",
+                                               "--format=%(refname)", "refs/heads").split()
+
+        self.ok("protect", repo="demo", branch="feature")
+        self.assertTrue(delete())
+        self.ok("unprotect", repo="demo", branch="feature")
+        self.assertFalse(delete())  # so the request above was one git would have obeyed
 
     def test_merging_needs_current_approvals_from_others(self):
         self.protect(approvals=1)
@@ -393,6 +425,121 @@ class Queue(Manage):
         self.land()
         [entry] = self.ok("flow", repo="demo")["dropped"]
         self.assertEqual(entry["number"], other)
+
+    def test_a_merge_by_hand_during_a_pass_keeps_its_run(self):
+        git(self.work, "switch", "-q", "main")
+        self.commit(".github/workflows/ci.yml", WORKFLOW, "add checks")
+        git(self.work, "push", "-q", "origin", "main")
+        actions.set_enabled(self.forge.path("demo"), True)
+        first, second, third = [self.propose(f"f{i}", f"f{i}.txt", "x\n") for i in range(3)]
+        for number in (first, second):
+            self.ok("queue_pr", "writer", repo="demo", number=number)
+        asked = []
+
+        def allowed(who, repo):
+            asked.append(who)
+            if len(asked) == 2:  # someone presses Merge while the pass is going on
+                self.forge.merge_pr("demo", third)
+                return False
+            return True
+
+        flow.land(self.forge, allowed)
+        self.assertEqual([r["sha"] for r in self.forge.list_runs("demo")
+                          if r["ref"] == "refs/heads/main" and r["status"] == "queued"],
+                         [self.tip("main")])
+
+    def test_what_can_never_land_leaves_the_queue(self):
+        git(self.work, "push", "-q", "origin", "main:release")
+        number = self.propose("one", "one.txt", "x\n")
+        other = self.ok("create_pr", "writer", repo="demo", title="for release", head="one",
+                        base="release")["number"]
+        self.ok("queue_pr", "writer", repo="demo", number=other)
+        git(self.forge.path("demo"), "branch", "-D", "release")
+        self.land()
+        page = self.ok("flow", repo="demo")
+        self.assertEqual((page["queue"], page["waiting"]), ([], 0))
+        self.assertIn("release", page["dropped"][0]["reason"])
+        self.ok("queue_pr", "writer", repo="demo", number=number)
+        self.ok("merge_pr", repo="demo", number=number)  # by hand: its place goes with it
+        page = self.ok("flow", repo="demo")
+        self.assertEqual([e["number"] for e in page["queue"] + page["dropped"]], [other])
+        self.assertEqual((page["waiting"], page["unqueued_total"]), (0, 0))
+
+    def test_one_taken_out_while_a_pass_is_running_is_not_merged(self):
+        first, second = [self.propose(name, f"{name}.txt", "x\n") for name in ("one", "two")]
+        for number in (first, second):
+            self.ok("queue_pr", "writer", repo="demo", number=number)
+        asked = []
+
+        def allowed(who, repo):
+            asked.append(who)
+            if len(asked) == 2:  # someone presses Remove on the one about to be looked at
+                self.forge.dequeue_pr("demo", second)
+            return True
+
+        flow.land(self.forge, allowed)
+        self.assertEqual([self.state(n)["state"] for n in (first, second)], ["merged", "open"])
+        self.assertNotIn("two.txt", self.files())
+
+    def test_a_git_fault_keeps_it_in_the_queue(self):
+        number = self.propose("one", "one.txt", "x\n")
+        self.ok("queue_pr", "writer", repo="demo", number=number)
+        run = gitio.run
+
+        def failing(command, status):
+            def fake(git_dir, *args, **kwargs):
+                if args[0] == command:
+                    raise gitio.HangarError("git took too long and was stopped", status)
+                return run(git_dir, *args, **kwargs)
+            return fake
+
+        # listing the branches, merging, and moving the base branch
+        for command, status in (("for-each-ref", 504), ("merge-tree", 400), ("update-ref", 400)):
+            with mock.patch.object(gitio, "run", failing(command, status)):
+                self.land()
+            page = self.ok("flow", repo="demo")
+            self.assertEqual((page["waiting"], page["dropped"]), (1, []), command)
+        self.land()  # git answers again
+        self.assertEqual(self.state(number)["state"], "merged")
+
+    def test_a_killed_git_process_keeps_it_in_the_queue_too(self):
+        """It exits with a code and says nothing, which must not read as an answer about the branch."""
+        number = self.propose("one", "one.txt", "x\n")
+        self.ok("queue_pr", "writer", repo="demo", number=number)
+        real = subprocess.run
+
+        def killed(command, code):
+            def fake(args, *rest, **kwargs):
+                if command in args:
+                    return subprocess.CompletedProcess(args, code, b"", b"")
+                return real(args, *rest, **kwargs)
+            return fake
+
+        for command, code in (("rev-parse", 1), ("rev-parse", 128), ("merge-tree", 1)):
+            with mock.patch.object(gitio.subprocess, "run", killed(command, code)):
+                self.land()
+            page = self.ok("flow", repo="demo")
+            self.assertEqual((page["waiting"], page["dropped"]), (1, []), (command, code))
+        self.land()
+        self.assertEqual(self.state(number)["state"], "merged")
+
+    def test_from_a_fork_it_lands_and_a_later_push_there_drops_it(self):
+        self.ok("fork", repo="demo", name="copy")
+        there = self.remote.replace("demo.git", "copy.git")
+        numbers = []
+        for branch in ("one", "two"):
+            git(self.work, "switch", "-q", "-C", branch, "origin/main")
+            self.commit(f"{branch}.txt", "x\n", branch)
+            git(self.work, "push", "-q", there, branch)
+            numbers.append(self.ok("create_fork_pr", repo="demo", title=branch, head_repo="copy",
+                                   head=branch)["number"])
+            self.ok("queue_pr", repo="demo", number=numbers[-1])
+        self.commit("late.txt", "x\n", "late")
+        git(self.work, "push", "-q", there, "two")
+        self.land()
+        self.assertEqual([self.state(n)["state"] for n in numbers], ["merged", "open"])
+        self.assertIn("changed", self.ok("flow", repo="demo")["dropped"][0]["reason"])
+        self.assertIn("one.txt", self.files())
 
     def test_checks_that_can_never_run_are_not_waited_for(self):
         self.ok("protect", repo="demo", branch="main", checks=True)

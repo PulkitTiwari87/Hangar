@@ -207,9 +207,10 @@ class LocalForge(Projects, Wiki, Packages, Pages, Review, Flow):
         if new_name == repo:
             return self.get_repo(repo)
         target = self.repos / f"{gitio.check_name(new_name)}.git"
-        if new_name.casefold() != repo.casefold():
-            if any(n.casefold() == target.name.casefold() for n in os.listdir(self.repos)):
-                raise HangarError(f"repository already exists: {new_name}", 409)
+        # Where names ignore case one of these cannot exist beside it; elsewhere it can.
+        if any(n.casefold() == target.name.casefold()
+               for n in os.listdir(self.repos) if n != directory.name):
+            raise HangarError(f"repository already exists: {new_name}", 409)
         self._forget(new_name)  # what a folder deleted by hand left behind must not be inherited
         moved = False
         try:
@@ -469,13 +470,20 @@ class LocalForge(Projects, Wiki, Packages, Pages, Review, Flow):
         actions.enqueue(self, repo, "refs/heads/" + base, merged, "push")
         return self.get_item(repo, "pr", number)
 
-    def _merge(self, repo, number, sha=None, method="merge"):
-        """Merge, leaving the workflows to the caller: (base branch, new commit)."""
+    def _merge(self, repo, number, sha=None, method="merge", entry=None):
+        """Merge, leaving the workflows to the caller: (base branch, new commit).
+
+        `entry` is the place in the queue this is being done for, if it is."""
         if method not in ("merge", "squash"):
             raise HangarError("the merge method is merge or squash")
         directory = self.path(repo)
         identity = self.identity()
         with self._db(write=True) as db:  # the write lock also serialises merges
+            # Read under the lock: it may have been taken out, or queued anew, since it was read.
+            if entry and not db.execute(
+                    "SELECT 1 FROM merge_queue WHERE rowid=? AND sha=? AND added=? AND method=?",
+                    (entry["id"], entry["sha"], entry["added"], entry["method"])).fetchone():
+                raise HangarError("it is no longer in the queue", 409)
             row = self._row(db, repo, "pr", number)
             if row["state"] != "open":
                 raise HangarError(f"cannot merge a {row['state']} pull request", 409)
@@ -506,6 +514,7 @@ class LocalForge(Projects, Wiki, Packages, Pages, Review, Flow):
                        f"VALUES (?,?,?,?,{flow.NOW})", (repo, int(number), method, head))
             db.execute("UPDATE items SET state='merged', merge_sha=? WHERE repo=? AND number=?",
                        (merged, repo, int(number)))
+            db.execute("DELETE FROM merge_queue WHERE repo=? AND number=?", (repo, int(number)))
         return row["base"], merged
 
     def pushed(self, repo, before):

@@ -4,6 +4,7 @@ A pull request is queued instead of merged by hand. `hangar serve` lands queued 
 another as soon as they are allowed to land (see `Review.merge_block`), then runs the workflows
 once for the new tip of each branch instead of once for every merge. One that conflicts, has
 changed since it was queued, or can never pass is dropped with the reason; the rest carry on.
+A fault that says nothing about the pull request, such as git being too slow, leaves it queued.
 
 What it does not do: the merged result is tested after it lands, not before.
 """
@@ -12,7 +13,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 from . import actions, gitio
-from .gitio import HangarError
+from .gitio import CannotMerge, HangarError
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS merge_queue (
@@ -86,9 +87,13 @@ class Flow:
             counts = dict(db.execute(
                 "SELECT substr(merged, 1, 10), COUNT(*) FROM merge_log "
                 "WHERE repo=? AND merged>=? GROUP BY 1", (repo, days[0])).fetchall())
-            open_count = db.execute(
-                "SELECT COUNT(*) FROM items WHERE repo=? AND kind='pr' AND state='open'",
-                (repo,)).fetchone()[0]
+            # Counted apart from the lists, which stop at SHOWN.
+            open_count, unqueued_total = db.execute(
+                "SELECT COUNT(*), COUNT(*) - COUNT(q.number) FROM items i "
+                "LEFT JOIN merge_queue q ON q.repo=i.repo AND q.number=i.number "
+                "WHERE i.repo=? AND i.kind='pr' AND i.state='open'", (repo,)).fetchone()
+            waiting = db.execute("SELECT COUNT(*) FROM merge_queue WHERE repo=? AND state='waiting'",
+                                 (repo,)).fetchone()[0]
             unqueued = db.execute(
                 "SELECT i.number, i.title, i.author, i.head, i.base, f.number IS NOT NULL AS from_fork "
                 "FROM items i LEFT JOIN pr_forks f ON f.repo=i.repo AND f.number=i.number "
@@ -103,6 +108,8 @@ class Flow:
         return {
             "days": [{"day": day, "merged": counts.get(day, 0)} for day in days],
             "open": open_count,
+            "waiting": waiting,
+            "unqueued_total": unqueued_total,
             "queue": self.merge_queue(repo),
             "dropped": self.merge_queue(repo, "dropped"),
             # A fork's code is queued from its own page, after reading it: it has no sha here.
@@ -124,15 +131,23 @@ def land(forge, allowed=lambda who, repo: True):
     for entry in entries:
         try:
             done = _land(forge, entry, allowed, refs)
+        except HangarError as error:
+            if error.status == 404:  # the repository or the pull request is gone
+                _drop(forge, entry, str(error))
+            else:  # git failed or was too slow: that says nothing about the pull request
+                _wait(forge, entry, f"trying again: {error}")
+            continue
         except Exception:  # one broken entry must not stop the queue
             traceback.print_exc()
             continue
         if done:
             landed += 1
-            base, sha = done
-            tips[entry["repo"], base] = (entry["who"], sha)
-    for (repo, base), (who, sha) in tips.items():
-        _check_tip(forge.as_user(who), repo, base, sha)
+            tips[entry["repo"], done] = entry["who"]
+    for (repo, base), who in tips.items():
+        try:
+            _check_tip(forge.as_user(who), repo, base)
+        except Exception:
+            traceback.print_exc()
     return landed
 
 
@@ -147,7 +162,7 @@ def lander(forge, stop, allowed):
 
 
 def _land(forge, entry, allowed, refs):
-    """Land one entry if it is ready: (base branch, merge sha), else None."""
+    """Land one entry if it is ready: the branch it landed on, else None."""
     repo, number, who = entry["repo"], entry["number"], entry["who"]
     directory = forge.path(repo)
     with forge._db() as db:
@@ -162,37 +177,43 @@ def _land(forge, entry, allowed, refs):
     if head != entry["sha"]:
         return _drop(forge, entry, "the branch changed after it was queued: queue it again" if head
                      else "its branch is gone")
+    if item["base"] not in (name.removeprefix("refs/heads/") for name in _branches(forge, repo, refs)):
+        return _drop(forge, entry, f"the branch {item['base']} is gone")
     with forge._db() as db:
         reason = forge.merge_block(db, item, head)
     if reason:
         never = _never(forge, directory, item, head)
         return _drop(forge, entry, never) if never else _wait(forge, entry, reason)
-    base = gitio.resolve(directory, "refs/heads/" + item["base"])
+    # Anything else that stops it is looked at again, from the start, on the next pass.
     try:
-        _, merged = forge.as_user(who)._merge(repo, number, head, entry["method"])
-    except HangarError as error:
-        with forge._db() as db:
-            state = forge._row(db, repo, "pr", number)["state"]
-        if state == "merged":  # another pass got there first
-            return _remove(forge, entry)
-        if gitio.resolve(directory, "refs/heads/" + item["base"]) != base:
-            return _wait(forge, entry, f"{item['base']} moved while merging; trying again")
+        forge.as_user(who)._merge(repo, number, head, entry["method"], entry)
+    except CannotMerge as error:
         return _drop(forge, entry, str(error))
-    _remove(forge, entry)
-    return item["base"], merged
+    except HangarError as error:  # the branches were there a moment ago: do not believe a 404 yet
+        return _wait(forge, entry, f"trying again: {error}")
+    return item["base"]  # merging took it out of the queue
+
+
+def _branches(forge, repo, refs):
+    """The repository's branches and tags, read once a pass."""
+    if repo not in refs:
+        refs[repo] = gitio.refs(forge.path(repo))
+    return refs[repo]
 
 
 def _head(forge, directory, item, refs):
     """The pull request's commit now. `refs` keeps each repository's branches for this pass."""
     source = item["head_repo"] if item["from_fork"] else item["repo"]
-    if not source:  # the fork is gone: the last copy is what there is
-        return forge._head_sha(directory, item)
-    if source not in refs:
-        try:
-            refs[source] = gitio.refs(forge.path(source))
-        except HangarError:
-            return forge._head_sha(directory, item)
-    return refs[source].get("refs/heads/" + item["head"])
+    if source:
+        try:  # None only when the branches were read and it is not among them
+            return _branches(forge, source, refs).get("refs/heads/" + item["head"])
+        except HangarError as error:
+            if error.status != 404:
+                raise
+    # The fork is gone: the last copy of its branch is what there is. Listed, not resolved,
+    # so that a failing git cannot read as "no such branch".
+    return gitio.text(directory, "for-each-ref", "--format=%(objectname)",
+                      f"refs/pull/{item['number']}/head").strip() or None
 
 
 def _never(forge, directory, item, head):
@@ -237,9 +258,11 @@ def _wait(forge, entry, reason):
             db.execute(f"UPDATE merge_queue SET reason=? {_SAME}", (reason, *_key(entry)))
 
 
-def _check_tip(forge, repo, base, sha):
+def _check_tip(forge, repo, base):
     """Run the workflows once for what has landed, and drop queued runs of older tips."""
     ref = "refs/heads/" + base
+    # The tip as it is now: someone may have merged or pushed since the queue last did.
+    sha = gitio.resolve(forge.path(repo), ref)
     ids = actions.enqueue(forge, repo, ref, sha, "push")
     if ids:
         marks = ",".join("?" * len(ids))

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS protections (
 """
 MAX_APPROVALS = 6
 _HUNK = re.compile(r"@@ -(\d+)(?:,\d+)? \+(\d+)")
-_COMMAND = re.compile(rb"([0-9a-f]{40,64}) ([0-9a-f]{40,64}) ([^\0\n]+)")
+# Git takes ids in either case.
+_COMMAND = re.compile(rb"([0-9a-fA-F]{40,64}) ([0-9a-fA-F]{40,64}) ([^\0\n]+)")
 
 
 def diff_lines(diff):

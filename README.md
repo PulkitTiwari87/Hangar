@@ -55,7 +55,7 @@ Actions also need PyYAML (`pip install -e ".[actions]"`) and Docker, with the jo
 python demo/demo.py          # then open http://127.0.0.1:8471
 ```
 
-It fills a throwaway folder, `.demo-home/`, with made-up repositories, pull requests, issues, Actions runs, a wiki, a board, a package, a published site and a working copy. Your own data is not touched. The sign-in is written to `.demo-home/login.txt`. The Actions runs need Docker.
+It fills a throwaway folder, `.demo-home/`, with made-up repositories, pull requests, issues, Actions runs, a wiki, a board, a merge queue, a package, a published site and a working copy. Your own data is not touched. The sign-in is written to `.demo-home/login.txt`. The Actions runs need Docker.
 
 The web app has the landing page's look, with three themes (Aurora, Candy, Daylight) picked in the bottom corner.
 
@@ -170,8 +170,9 @@ hangar serve --jobs 4                                # four Actions runs at once
 - One that is waiting for an approval or a check stays in the queue. One that conflicts, fails its checks, or is pushed to after it was queued is dropped, with the reason.
 - After a batch lands, the workflows run **once** for the new branch, not once per merge. Older runs of that branch still waiting are skipped.
 - The queue does not test several pull requests together **before** landing them: a bad pair shows up in that run afterwards.
+- Stopping the server in the middle of a batch can skip that batch's run; the next one covers it.
 
-`python demo/bench.py` measures landing on your machine. On a Windows 11 laptop with 20 threads it landed 300 pull requests in 74 seconds, in a tiny repository with no conflicts and no checks. Hangar is git on one machine; [at far larger scales](https://www.anthropic.com/engineering/redesigning-source-control) teams have replaced git itself.
+`python demo/bench.py` measures landing on your machine. On a Windows 11 PC with 20 threads it landed 300 pull requests in 74 seconds, in a tiny repository with no conflicts and no checks. Hangar is git on one machine; [at far larger scales](https://www.anthropic.com/engineering/redesigning-source-control) teams have replaced git itself.
 
 ## Workspace
 

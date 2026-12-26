@@ -87,7 +87,8 @@ class Rules(Shared):
                 error = body.get("error") if isinstance(body, dict) else None
                 if role is None:
                     self.assertEqual((status, error), (404, "no such repository: demo"), label)
-                elif LEVELS[role] < LEVELS[level] or (name == "set_owner" and who == "manager"):
+                elif LEVELS[role] < LEVELS[level] or (
+                        name in ("set_owner", "delete_repo", "rename_repo") and who == "manager"):
                     self.assertEqual(status, 403, label)
                 else:
                     self.assertNotIn(status, (401, 403), label)

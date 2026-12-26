@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hangar: thousands of pull requests a day</title>
-<meta name="description" content="What landing thousands of pull requests a day takes, what Hangar's merge queue does about it, and what it measured on one laptop.">
+<meta name="description" content="What landing thousands of pull requests a day takes, what Hangar's merge queue does about it, and what it measured on one PC.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500..800&family=Instrument+Sans:wght@400..700&display=swap" rel="stylesheet">
@@ -88,7 +88,7 @@
         <p id="answer" aria-live="polite">One lands every 86 seconds, day and night. With 5 minutes of checks on each, 4 jobs have to run at once.</p>
       </div>
       <div class="card">
-        <h3>Measured on one laptop</h3>
+        <h3>Measured on one PC</h3>
         <span class="big">300 in 74 s</span>
         <p>The merge queue landing 300 pull requests, about a quarter of a second each. Windows 11, 20 threads, a tiny repository, no conflicts and no checks: it measures landing alone. A large repository will be slower, and checks take far longer than landing.</p>
         <pre>python demo/bench.py</pre>
